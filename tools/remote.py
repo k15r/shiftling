@@ -6,6 +6,7 @@ Usage: python remote.py HOST log SECONDS OUTPUT_FILE
 The board makes its own key and hands it to the first computer that asks. It is
 kept in keys.json. To use another computer, hold the BOOT button for 3 s first.
 """
+import hashlib
 import json
 import pathlib
 import sys
@@ -30,7 +31,10 @@ def load_key(host):
     key = keys.get(board, "")
     try:
         if key:
-            request(f"http://{host}/log?from=0").close()  # still valid?
+            # Is it still valid? Read the whole answer: closing early makes the board
+            # reset the next connection.
+            with request(f"http://{host}/log?from=0") as reply:
+                reply.read()
             return
     except urllib.error.HTTPError as error:
         if error.code != 403:
@@ -66,13 +70,33 @@ def follow_log(host, seconds, path):
 
 def update(host, path):
     boundary = "shiftling-firmware"
+    firmware = pathlib.Path(path).read_bytes()
     body = (
         f'--{boundary}\r\nContent-Disposition: form-data; name="firmware"; filename="firmware.bin"\r\n'
         "Content-Type: application/octet-stream\r\n\r\n"
-    ).encode() + pathlib.Path(path).read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+    ).encode() + firmware + f"\r\n--{boundary}--\r\n".encode()
     headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-    with request(f"http://{host}/update", body, headers, timeout=120) as reply:
-        print(reply.read().decode())
+    try:
+        with request(f"http://{host}/update", body, headers, timeout=120) as reply:
+            print(reply.read().decode().strip())
+    except urllib.error.HTTPError as error:
+        sys.exit(f"update refused: {error.code} {error.read().decode().strip()}")
+    except OSError as error:  # the answer can get lost in the restart
+        print(f"no answer ({error}), checking what is running")
+    wanted, reached = hashlib.md5(firmware).hexdigest(), False
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+        time.sleep(3)
+        try:
+            with request(f"http://{host}/api/wifi") as reply:
+                running = json.load(reply).get("firmware")
+        except OSError:
+            continue
+        reached = True
+        if running == wanted:
+            print("verified: the new firmware is running")
+            return
+    sys.exit("NOT updated: another firmware is running" if reached else "NOT verified: board not reachable")
 
 
 load_key(sys.argv[1])

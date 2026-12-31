@@ -8,6 +8,7 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <esp_core_dump.h>
+#include <nvs_flash.h>
 #include <stdarg.h>
 
 namespace remote {
@@ -15,7 +16,7 @@ namespace {
 
 constexpr size_t kRingSize = 2 * 1024 * 1024;
 constexpr size_t kMaxChunk = 16 * 1024;
-constexpr char kHostname[] = "shiftling";
+constexpr size_t kMaxNameLength = 13;  // what fits into the Bluetooth advertisement
 
 char* ring = nullptr;
 char* chunk = nullptr;
@@ -29,11 +30,15 @@ void (*addProgramRoutes)(WebServer&) = nullptr;
 
 // Phones refuse passwords shorter than 8 characters. This one is no secret: it
 // only keeps the home network's password from being typed over an open network.
-constexpr char kSetupSsid[] = "Shiftling-Setup";
 constexpr char kSetupPassword[] = "shiftling";
 constexpr int kBootButton = 0;
 constexpr uint32_t kOfflineBeforeSetupMs = 60000;
 constexpr uint32_t kManualSetupMs = 10 * 60000;
+constexpr uint32_t kHoldForSetupMs = 3000;
+// Resetting happens on release, and not after a very long hold: a serial monitor
+// on the USB port can pull the same pin low for as long as it is open.
+constexpr uint32_t kHoldForResetMs = 10000;
+constexpr uint32_t kHoldTooLongMs = 30000;
 constexpr uint32_t kJoinTimeoutMs = 25000;
 
 struct Credentials {
@@ -51,7 +56,9 @@ uint32_t lastOnlineMs = 0;
 uint32_t lastRetryMs = 0;
 uint32_t ownerSinceMs = 0;  // BOOT button held, 0 = not lately
 String token;               // key for /log and /update, made by this board
+std::string boardName;
 volatile bool setupOpen = false;
+volatile bool armed = false;  // see resetArmed()
 
 extern const char kWifiPage[] asm("_binary_web_wifi_html_start");
 
@@ -62,6 +69,80 @@ constexpr char kStatusPage[] = R"html(<!doctype html><meta charset="utf-8">
 const s=document.getElementById('s');
 async function tick(){try{const r=await fetch('/status',{signal:AbortSignal.timeout(3000)});s.textContent=await r.text()}
 catch{s.textContent='No answer from the ESP32'}setTimeout(tick,700)}tick()</script>)html";
+
+// "Shiftling 514" -> "Shiftling-514", for places that allow no spaces.
+std::string dashedName(bool lowerCase) {
+  std::string out = boardName;
+  for (char& c : out) c = c == ' ' ? '-' : lowerCase ? tolower(c) : c;
+  return out;
+}
+
+std::string ownName() {
+  uint8_t mac[6] = {};
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
+  char buf[kMaxNameLength + 1];
+  snprintf(buf, sizeof(buf), "Shiftling %X%02X", mac[4] & 0x0F, mac[5]);
+  return buf;
+}
+
+bool validName(const std::string& name) {
+  if (name.empty() || name.size() > kMaxNameLength) return false;
+  for (const char c : name) {
+    if (!isalnum(static_cast<uint8_t>(c)) && c != ' ' && c != '-') return false;
+  }
+  return isalnum(static_cast<uint8_t>(name.front())) && isalnum(static_cast<uint8_t>(name.back()));
+}
+
+void loadName() {
+  Preferences prefs;
+  prefs.begin("remote", false);
+  if (prefs.isKey("name")) boardName = prefs.getString("name", "").c_str();
+  prefs.end();
+  if (!validName(boardName)) boardName = ownName();
+}
+
+// The name is part of what Bluetooth and Wi-Fi announce, so it needs a restart.
+void handleName() {
+  if (!requireOwnPage(server)) return;
+  const std::string wanted = server.arg("name").c_str();
+  if (!wanted.empty() && !validName(wanted)) {
+    return server.send(400, "text/plain; charset=utf-8",
+                       "Der Name darf 1 bis 13 Zeichen haben: Buchstaben ohne Umlaute, Ziffern, Leerzeichen und "
+                       "Bindestrich, am Anfang und Ende kein Leerzeichen oder Bindestrich.");
+  }
+  Preferences prefs;
+  prefs.begin("remote", false);
+  if (wanted.empty()) prefs.remove("name");
+  else prefs.putString("name", wanted.c_str());
+  prefs.end();
+  boardName = wanted.empty() ? ownName() : wanted;
+  logf("[%lu] NAME is now %s, restarting\n", millis(), boardName.c_str());
+  server.send(200, "application/json",
+              ("{\"name\":" + jsonString(boardName) + ",\"host\":" + jsonString(dashedName(true)) + "}").c_str());
+  delay(500);
+  ESP.restart();
+}
+
+// Forgets Wi-Fi, name, key and settings, as if just flashed. A stored crash may
+// hold parts of the memory, so it goes too. The caller restarts the board.
+bool forgetEverything() {
+  const esp_err_t result = nvs_flash_erase();
+  esp_core_dump_image_erase();
+  logf("[%lu] RESET everything stored is erased: %s\n", millis(), esp_err_to_name(result));
+  return result == ESP_OK;
+}
+
+void handleReset() {
+  if (!requireOwnPage(server)) return;
+  if (forgetEverything()) {
+    boardName = ownName();
+    server.send(200, "application/json", ("{\"setup\":" + jsonString(dashedName(false) + "-Setup") + "}").c_str());
+  } else {
+    server.send(500, "text/plain; charset=utf-8", "Das Löschen hat nicht geklappt.");
+  }
+  delay(500);
+  ESP.restart();
+}
 
 bool authorized() { return token.length() && server.header("X-Token") == token; }
 
@@ -156,7 +237,7 @@ void openSetupNetwork(const char* why) {
   WiFi.setAutoReconnect(false);
   if (!wifiConnected()) WiFi.disconnect();
   WiFi.mode(WIFI_AP_STA);
-  const bool ok = WiFi.softAP(kSetupSsid, kSetupPassword);
+  const bool ok = WiFi.softAP((dashedName(false) + "-Setup").c_str(), kSetupPassword);
   dns.start(53, "*", WiFi.softAPIP());
   setupOpen = true;
   lastRetryMs = millis();
@@ -213,11 +294,22 @@ void manageWifi() {
   const bool joining = joinState == Join::kRequested || joinState == Join::kTrying;
 
   static uint32_t bootHeldSinceMs = 0;
-  if (digitalRead(kBootButton) == HIGH) bootHeldSinceMs = 0;
-  else if (!bootHeldSinceMs) bootHeldSinceMs = now;
-  else if (now - bootHeldSinceMs > 3000) {
-    openSetupNetwork("BOOT button");
-    ownerSinceMs = now;
+  if (digitalRead(kBootButton) == HIGH) {
+    if (armed) {
+      forgetEverything();
+      delay(200);
+      ESP.restart();
+    }
+    bootHeldSinceMs = 0;
+  } else if (!bootHeldSinceMs) {
+    bootHeldSinceMs = now;
+  } else {
+    const uint32_t heldMs = now - bootHeldSinceMs;
+    if (heldMs > kHoldForSetupMs) {
+      openSetupNetwork("BOOT button");
+      ownerSinceMs = now;
+    }
+    armed = heldMs > kHoldForResetMs && heldMs < kHoldTooLongMs;
   }
   if (!ownerPresent()) ownerSinceMs = 0;
 
@@ -239,7 +331,11 @@ void manageWifi() {
 void handleWifiState() {
   String id = WiFi.macAddress();
   id.replace(":", "");
-  std::string json = "{\"id\":" + jsonString(id.c_str()) + ",\"connected\":";
+  // Checksum of the running firmware, so that an update can be verified.
+  static const String firmware = ESP.getSketchMD5();
+  std::string json = "{\"id\":" + jsonString(id.c_str()) + ",\"firmware\":" + jsonString(firmware.c_str());
+  json += ",\"name\":" + jsonString(boardName) + ",\"host\":" + jsonString(dashedName(true));
+  json += ",\"connected\":";
   json += wifiConnected() ? "true" : "false";
   json += ",\"ssid\":" + jsonString((wifiConnected() ? WiFi.SSID() : active.ssid).c_str());
   json += ",\"ip\":" + jsonString(wifiConnected() ? WiFi.localIP().toString().c_str() : "");
@@ -336,7 +432,7 @@ void webTask(void*) {
   loadCredentials();
   pinMode(kBootButton, INPUT_PULLUP);
   WiFi.persistent(false);  // we store the credentials ourselves
-  WiFi.setHostname(kHostname);
+  WiFi.setHostname(dashedName(true).c_str());
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.onEvent(
@@ -346,7 +442,10 @@ void webTask(void*) {
              WiFi.disconnectReasonName(reason));
       },
       ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { logf("[%lu] WIFI a device joined our setup network\n", millis()); },
+               ARDUINO_EVENT_WIFI_AP_STACONNECTED);
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { logf("[%lu] WIFI a device left our setup network\n", millis()); },
+               ARDUINO_EVENT_WIFI_AP_STADISCONNECTED);
   // Several access points can share the name: join the strongest, not the first.
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
@@ -364,6 +463,8 @@ void webTask(void*) {
   server.on("/api/wifi", HTTP_GET, handleWifiState);
   server.on("/api/wifi", HTTP_POST, handleWifiJoin);
   server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
+  server.on("/api/name", HTTP_POST, handleName);
+  server.on("/api/reset", HTTP_POST, handleReset);
   server.on("/pair", HTTP_POST, handlePair);
   server.on("/log", HTTP_GET, handleLog);
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateData);
@@ -380,7 +481,7 @@ void webTask(void*) {
         logf("[%lu] WIFI connected ip=%s rssi=%d\n", millis(), WiFi.localIP().toString().c_str(),
              WiFi.RSSI());
         if (!servicesUp) {
-          MDNS.begin(kHostname);
+          MDNS.begin(dashedName(true).c_str());
           MDNS.addService("http", "tcp", 80);
           servicesUp = true;
         }
@@ -401,6 +502,10 @@ void setStatusProvider(std::string (*provider)()) { statusProvider = provider; }
 void setRoutes(void (*addRoutes)(WebServer&)) { addProgramRoutes = addRoutes; }
 
 bool setupNetworkOpen() { return setupOpen; }
+
+bool resetArmed() { return armed; }
+
+const std::string& deviceName() { return boardName; }
 
 bool requireOwnPage(WebServer& request) {
   if (request.header("X-Shiftling").length()) return true;
@@ -457,6 +562,7 @@ void logf(const char* format, ...) {
 
 void begin() {
   lock = xSemaphoreCreateMutex();
+  loadName();
   ring = static_cast<char*>(ps_malloc(kRingSize));
   chunk = static_cast<char*>(ps_malloc(kMaxChunk));
   if (!ring || !chunk) {

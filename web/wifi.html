@@ -14,7 +14,7 @@ button:disabled{opacity:.5}
 #list span:first-child{overflow-wrap:anywhere}#list span:last-child{color:#9c9c9c;white-space:nowrap}
 #message{margin-top:16px;color:#efefef}a{color:#6aabf1}
 </style></head><body>
-<h1>WLAN einrichten</h1><p id="state">Lade …</p>
+<h1 id="title">WLAN einrichten</h1><p id="state">Lade …</p>
 <div id="list"></div><button id="scan" type="button">Neu suchen</button>
 <form id="form">
 <label for="ssid">WLAN-Name</label><input id="ssid" name="ssid" maxlength="32" required autocapitalize="off" autocorrect="off" spellcheck="false">
@@ -27,7 +27,8 @@ button:disabled{opacity:.5}
 const $=id=>document.getElementById(id),sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const get=async url=>(await fetch(url,{signal:AbortSignal.timeout(5000)})).json();
 const strength=rssi=>rssi>-60?'sehr gut':rssi>-70?'gut':rssi>-80?'mittel':'schwach';
-async function state(){const s=await get('/api/wifi');
+let host='';
+async function state(){const s=await get('/api/wifi');host=s.host;document.title=s.name+' WLAN';$('title').textContent=s.name+': WLAN einrichten';
   $('state').textContent=s.connected?`Verbunden mit „${s.ssid}“ (${s.ip}, Empfang ${strength(s.rssi)})`:'Mit keinem WLAN verbunden.';return s}
 async function scan(){
   $('scan').disabled=true;$('scan').textContent='Suche …';
@@ -49,9 +50,9 @@ $('form').onsubmit=async e=>{e.preventDefault();$('save').disabled=true;const sa
     if(!r.ok){say(await r.text());return}
     say('Verbinde … das dauert bis zu 30 Sekunden.');
     for(let i=0;i<20;i++){await sleep(2000);let s;try{s=await state()}catch{continue}
-      if(s.state==='joined'){say(`Geschafft! Wechsle jetzt zurück ins WLAN „${s.ssid}“ und öffne http://${s.ip} oder http://shiftling.local`);$('password').value='';return}
+      if(s.state==='joined'){say(`Geschafft! Wechsle jetzt zurück ins WLAN „${s.ssid}“ und öffne http://${s.ip} oder http://${host}.local`);$('password').value='';return}
       if(s.state==='failed'){say('Das hat nicht geklappt. Stimmt das Passwort? Das bisherige WLAN bleibt gespeichert.');return}}
-    say('Keine Antwort mehr. Hat dein Gerät das WLAN gewechselt? Dann probier http://shiftling.local');
+    say(`Keine Antwort mehr. Hat dein Gerät das WLAN gewechselt? Dann probier http://${host}.local`);
   }catch{say('Der ESP32 antwortet nicht.')}finally{$('save').disabled=false}};
 state().catch(()=>$('state').textContent='Der ESP32 antwortet nicht.');scan();
 </script></body></html>

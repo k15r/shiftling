@@ -6,8 +6,8 @@ trainer. A small ESP32-S3 board sits between the bike and the app:
 ```
 Zwift Ride --BLE--> Shiftling <--BLE--> KICKR CORE 2
                         |
-                        +--BLE (FTMS trainer "Shiftling")---> training app
-                        +--Wi-Fi (OpenBikeControl)----------> buttons in the app
+                        +--BLE (FTMS trainer)---------------> training app
+                        +--Wi-Fi or BLE (OpenBikeControl)---> buttons in the app
                         +--Wi-Fi (web pages)----------------> phone on the handlebar
 ```
 
@@ -21,13 +21,22 @@ not supported.
 ## First start
 
 1. Flash the board (below) and power it. Without a known network it opens its
-   own Wi-Fi, `Shiftling-Setup`, password `shiftling`. Holding the BOOT button
-   for 3 s opens it too.
+   own Wi-Fi, e.g. `Shiftling-514-Setup`, password `shiftling`. Holding the BOOT
+   button for 3 s opens it too.
 2. Join it with a phone and choose the home network (2.4 GHz) on the page that
    opens, or at `http://192.168.4.1/wifi`.
-3. Open `http://shiftling.local` for the display and the settings.
-4. In the training app, choose "Shiftling" as the trainer and connect
+3. Open the address shown there, e.g. `http://shiftling-514.local`, for the
+   display and the settings.
+4. In the training app, choose "Shiftling 514" as the trainer and connect
    OpenBikeControl for the buttons.
+
+The three characters come from the chip's hardware address, so several boards can
+share a home. The name can be changed in the settings. Two boards near the same
+bike still compete for the trainer and the Ride: power only one.
+
+To forget the Wi-Fi network, name, key and settings, use the button at the end of
+the settings page, or hold the BOOT button until the LED turns steady white after
+10 s and let go. Holding it for more than 30 s does nothing.
 
 LED: red = nothing found, blue = trainer only, purple = Ride only, green = both,
 turquoise = app connected too, blinking = no Wi-Fi, blinking yellow = setup
@@ -48,10 +57,9 @@ An update restarts the board and clears the recorded ride and the log.
 `remote.py` gets its key from the board the first time and keeps it in `keys.json`
 (not in git). For another computer, hold the BOOT button for 3 s first.
 
-## Before giving it to anyone else
+## Before sharing the code
 
-- A board that was in use holds its owner's Wi-Fi password in flash. Erase it
-  first: `pio run -e proxy -t erase`, then flash it again.
+- Choose a licence. Without one, nobody else may use the code.
 - Trainer choice in the settings. Only names containing "KICKR" are accepted
   now, and the trainer must speak the Zwift protocol. Others would need gears
   turned into grade over FTMS.
@@ -59,7 +67,7 @@ An update restarts the board and clears the recorded ride and the log.
 - One Wi-Fi update out of eleven ended in an interrupt watchdog restart, cause
   unknown. The last crash is now logged after a restart.
 - Read up on patents on virtual shifting (a web search turned up US 11,986,700)
-  and check the name properly before selling anything.
+  and check the name properly.
 
 ## Protocol sources
 

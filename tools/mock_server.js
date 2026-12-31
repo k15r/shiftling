@@ -8,7 +8,7 @@ const gears = [7500, 8700, 9900, 11100, 12300, 13800, 15300, 16800, 18600, 20400
   26100, 28200, 30300, 32400, 34900, 37400, 39900, 42400, 45400, 48400, 51400, 54900];
 let settings = {gears, start: 12, hill: 100, ftp: 220, kg: 75, arrows: 'navigate'};
 let samples = [], km = 0, m = 0, climb = 0, joules = 0, speed = 0, ride = 1;
-let wifi = {connected: true, ssid: 'Beispiel-WLAN', ip: '192.168.1.50', rssi: -58, setup: false, state: 'idle'};
+let wifi = {name: 'Shiftling 514', host: 'shiftling-514', connected: true, ssid: 'Beispiel-WLAN', ip: '192.168.1.50', rssi: -58, setup: false, state: 'idle'};
 
 function step() {
   const t = samples.length, g = 3 * Math.sin(t / 140) + 2 * Math.sin(t / 47);
@@ -65,6 +65,12 @@ http.createServer((req, res) => {
       const f = Object.fromEntries(new URLSearchParams(body));
       if (url.pathname === '/api/settings') {
         settings = {gears: f.gears.split(',').map(Number), start: +f.start, hill: +f.hill, ftp: +f.ftp, kg: +f.kg, arrows: f.arrows};
+      } else if (url.pathname === '/api/reset') {
+        return json({setup: 'Shiftling-514-Setup'});
+      } else if (url.pathname === '/api/name') {
+        wifi.name = f.name || 'Shiftling 514';
+        wifi.host = wifi.name.toLowerCase().replace(/ /g, '-');
+        return json({name: wifi.name, host: wifi.host});
       } else if (url.pathname === '/api/wifi') {
         wifi.state = 'trying';
         setTimeout(() => { wifi = {...wifi, ssid: f.ssid, state: f.password === 'falsch123' ? 'failed' : 'joined'}; }, 3000);

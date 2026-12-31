@@ -2,7 +2,7 @@
 //
 //   Zwift Ride --BLE--> ESP32 <--BLE--> KICKR CORE 2
 //                         ^
-//                         BLE, as FTMS trainer "Shiftling"
+//                         BLE, as FTMS trainer "Shiftling ..."
 //                         v
 //                     training app
 //
@@ -23,7 +23,6 @@
 
 namespace {
 
-constexpr char kDeviceName[] = "Shiftling";
 
 // Grade limits in 0.01 %, whatever the app asks for.
 constexpr int kMinGrade = -1000;
@@ -75,6 +74,9 @@ NimBLECharacteristic* appPower = nullptr;
 NimBLECharacteristic* appControl = nullptr;
 NimBLECharacteristic* appStatus = nullptr;
 volatile bool appConnected = false;
+volatile int appLinks = 0;  // an app may connect for the buttons separately
+volatile uint16_t controllingLink = BLE_HS_CONN_HANDLE_NONE;
+NimBLECharacteristic* appBattery = nullptr;
 volatile uint32_t appDrops = 0;
 volatile uint32_t appGradeCommands = 0;
 
@@ -121,25 +123,33 @@ void setRideBattery(int percent, const char* source) {
   if (percent == rideBattery) return;
   remote::logf("[%lu] BATTERY %d%% (was %d%%, from %s)\n", millis(), percent, int(rideBattery), source);
   rideBattery = percent;
+  const uint8_t level = percent;
+  appBattery->setValue(&level, 1);
+  appBattery->notify();
 }
 
 // ---------------------------------------------------------------- app side
 
 class AppServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer*, NimBLEConnInfo& info) override {
+    appLinks = appLinks + 1;
     appConnected = true;
     remote::logf("[%lu] APP connected interval=%.1fms\n", millis(), info.getConnInterval() * 1.25);
   }
-  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
-    appConnected = false;
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo& info, int reason) override {
+    obc::bleLinkClosed(info.getConnHandle());
+    appLinks = max(0, appLinks - 1);
+    appConnected = appLinks > 0;
     appDrops = appDrops + 1;
-    appGrade = 0;  // back to a flat road
-    remote::logf("[%lu] APP disconnected reason=%d, road set to flat\n", millis(), reason);
+    const bool flat = !appConnected || info.getConnHandle() == controllingLink;
+    if (flat) appGrade = 0;  // back to a flat road
+    remote::logf("[%lu] APP disconnected reason=%d%s\n", millis(), reason, flat ? ", road set to flat" : "");
   }
 } appServerCallbacks;
 
 class AppControlCallbacks : public NimBLECharacteristicCallbacks {
-  void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo&) override {
+  void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo& info) override {
+    controllingLink = info.getConnHandle();
     const NimBLEAttValue value = chr->getValue();
     if (value.size() == 0) return;
     const uint8_t* d = value.data();
@@ -222,7 +232,19 @@ void startAppServer() {
   info->createCharacteristic(NimBLEUUID(static_cast<uint16_t>(0x2A29)), NIMBLE_PROPERTY::READ)
       ->setValue(std::string("DIY"));
   info->createCharacteristic(NimBLEUUID(static_cast<uint16_t>(0x2A24)), NIMBLE_PROPERTY::READ)
-      ->setValue(std::string(kDeviceName));
+      ->setValue(std::string("Shiftling"));
+  // The rest is what OpenBikeControl asks for.
+  char serial[13];
+  snprintf(serial, sizeof(serial), "%012llx", ESP.getEfuseMac());
+  const std::pair<uint16_t, std::string> details[] = {{0x2A25, serial}, {0x2A26, "1.0"}, {0x2A27, "ESP32-S3"}};
+  for (const auto& detail : details) {
+    info->createCharacteristic(NimBLEUUID(detail.first), NIMBLE_PROPERTY::READ)->setValue(detail.second);
+  }
+  appBattery = server->createService(kBattery)->createCharacteristic(
+      kBatteryLevel, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  const uint8_t unknownLevel = 100;
+  appBattery->setValue(&unknownLevel, 1);
+  obc::addBleService(server);
 
   server->start();
 
@@ -232,8 +254,12 @@ void startAppServer() {
   data.addServiceUUID(kCyclingPower);
   const uint8_t machine[] = {0x01, 0x20, 0x00};  // active, indoor bike
   data.setServiceData(kFtms, machine, sizeof(machine));
-  data.setName(kDeviceName);
+  data.setName(remote::deviceName());
   NimBLEDevice::getAdvertising()->setAdvertisementData(data);
+  // No room left in the advertisement itself for the long identifier.
+  NimBLEAdvertisementData more;
+  more.addServiceUUID(NimBLEUUID(obc::kBleServiceUuid));
+  NimBLEDevice::getAdvertising()->setScanResponseData(more);
 }
 
 // Answers after the write itself has been acknowledged.
@@ -441,8 +467,9 @@ std::string statusText() {
            "Gear: %d of %d (ratio %.2f)\nRoad: %.1f %%\nPower: %d W\nCadence: %.0f rpm\n\nRunning for %lu s",
            trainer.ready ? "ready" : "searching...", static_cast<unsigned long>(trainer.drops),
            ride.ready ? "ready" : "searching...", static_cast<unsigned long>(ride.drops),
-           appConnected ? "connected" : "waiting, pair \"Shiftling\"", static_cast<unsigned long>(appDrops),
-           obc::connectedApps() ? "connected" : "not connected", int(rideBattery), int(wantedGear) + 1, s.gearCount, s.gears[wantedGear] / 10000.0, appGrade / 100.0, power, cadence,
+           appConnected ? "connected" : ("waiting, pair " + remote::deviceName()).c_str(), static_cast<unsigned long>(appDrops),
+           obc::bluetoothApps() ? "connected (Bluetooth)" : obc::connectedApps() ? "connected (Wi-Fi)" : "not connected",
+           int(rideBattery), int(wantedGear) + 1, s.gearCount, s.gears[wantedGear] / 10000.0, appGrade / 100.0, power, cadence,
            millis() / 1000);
   return buf;
 }
@@ -557,7 +584,8 @@ void rideTask(void*) {
 
 // Red = nothing, blue = KICKR only, purple = Ride only, green = both ready,
 // turquoise = app connected too, white flash = button, blinking = no Wi-Fi,
-// yellow = our own Wi-Fi setup network is open.
+// yellow = our own Wi-Fi setup network is open, steady white = letting go of the
+// BOOT button now resets everything.
 void ledTask(void*) {
   for (;;) {
     uint8_t r = 0, g = 0, b = 0;
@@ -570,6 +598,7 @@ void ledTask(void*) {
       if (remote::setupNetworkOpen()) r = 40, g = 25, b = 0;
       else if (!remote::wifiConnected()) r = g = b = 0;
     }
+    if (remote::resetArmed()) r = g = b = 80;
     neopixelWrite(48, r, g, b);
     neopixelWrite(38, r, g, b);
     delay(50);
@@ -588,14 +617,14 @@ void setup() {
   remote::setStatusProvider(statusText);
   remote::setRoutes(addRoutes);
   remote::begin();
-  remote::logf("\nshiftling PROXY | psram=%u heap=%u reset=%d\n", ESP.getPsramSize(), ESP.getFreeHeap(),
+  remote::logf("\nshiftling PROXY | %s | psram=%u heap=%u reset=%d\n", remote::deviceName().c_str(), ESP.getPsramSize(), ESP.getFreeHeap(),
                esp_reset_reason());
   xTaskCreate(rideTask, "ride", 4096, nullptr, 1, nullptr);
   xTaskCreate(ledTask, "led", 3072, nullptr, 1, nullptr);
   controlReplies = xQueueCreate(16, sizeof(ControlReply));
   obc::begin();
 
-  NimBLEDevice::init(kDeviceName);
+  NimBLEDevice::init(remote::deviceName());
   startAppServer();
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setScanCallbacks(&scanCallbacks, false);
@@ -613,13 +642,29 @@ void loop() {
       updateTrainer();
     }
   }
-  if ((!trainer.connected || !ride.connected) && !scan->isScanning()) scan->start(5000, false, true);
-
+  if ((!trainer.connected || !ride.connected) && !scan->isScanning()) {
+    // By default the search listens all the time. Wi-Fi shares the antenna, and a
+    // phone joining our setup network needs answers in time: search 10 % then.
+    const bool sharing = remote::setupNetworkOpen();
+    scan->setInterval(sharing ? 300 : 0);  // ms, 0 = default
+    scan->setWindow(sharing ? 30 : 0);
+    scan->start(5000, false, true);
+  }
   // Offer the trainer to the app only while there is a real one behind it.
-  if (trainer.ready && !appConnected && !advertising->isAdvertising()) {
+  // An app that already uses the trainer still has to find us as a controller,
+  // so stay visible, more quietly, until one listens to the buttons. One link
+  // is kept free for that.
+  const bool wantButtons = appLinks == 1 && !obc::bluetoothApps();
+  static uint32_t retryAtMs = 0;
+  if (trainer.ready && (appLinks == 0 || wantButtons) && !advertising->isAdvertising() &&
+      static_cast<int32_t>(millis() - retryAtMs) >= 0) {
+    const uint16_t interval = appLinks ? 800 : 0;  // x 0.625 ms, 0 = default
+    advertising->setMinInterval(interval);
+    advertising->setMaxInterval(interval);
     const bool ok = advertising->start();
-    remote::logf("[%lu] APP advertising as %s: %s\n", millis(), kDeviceName, ok ? "ok" : "FAILED");
-    if (!ok) delay(500);
+    // Starting fails while a connection is being made: just try again later.
+    if (!ok) retryAtMs = millis() + 500;
+    if (ok) remote::logf("[%lu] APP advertising as %s%s\n", millis(), remote::deviceName().c_str(), appLinks ? " for buttons" : "");
   } else if (!trainer.ready && advertising->isAdvertising()) {
     advertising->stop();
   }

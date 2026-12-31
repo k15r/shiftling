@@ -121,4 +121,5 @@ for(const b of document.querySelectorAll('[data-min]')){const set=()=>document.q
 for(const id in hover){const cv=$(id);cv.onpointermove=cv.onpointerdown=e=>{hover[id]=e.offsetX;draw()};cv.onpointerleave=()=>{hover[id]=null;draw()}}
 $('reset').onclick=async()=>{if(confirm('Aufzeichnung löschen und neue Fahrt beginnen?'))try{await fetch('/api/ride/reset',{method:'POST',headers:{'X-Shiftling':'1'}})}catch{}};
 addEventListener('resize',draw);draw();tick();
+fetch('/api/wifi').then(r=>r.json()).then(s=>{document.title=s.name;document.querySelector('meta[name=apple-mobile-web-app-title]').content=s.name}).catch(()=>{});
 </script></body></html>

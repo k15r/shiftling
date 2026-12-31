@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <ESPmDNS.h>
+#include <NimBLEDevice.h>
 #include <WiFi.h>
 
 #include <string>
@@ -9,6 +10,9 @@
 #include "../common/remote.h"
 
 namespace obc {
+
+extern const char kBleServiceUuid[] = "d273f680-d548-419d-b9d1-fa0472345229";
+
 namespace {
 
 constexpr uint16_t kPort = 8089;
@@ -25,16 +29,39 @@ QueueHandle_t outgoing = nullptr;
 WiFiServer server(kPort, kMaxApps);
 WiFiClient apps[kMaxApps];
 bool inUse[kMaxApps] = {};
-volatile int appCount = 0;
+volatile int appCount = 0;  // over Wi-Fi
+NimBLECharacteristic* bleState = nullptr;
+constexpr int kMaxBleLinks = 4;
+constexpr uint16_t kNoLink = BLE_HS_CONN_HANDLE_NONE;
+// Links that listen to the buttons. Only changed from Bluetooth callbacks.
+volatile uint16_t bleLinks[kMaxBleLinks] = {kNoLink, kNoLink, kNoLink, kNoLink};
+
+int countBleLinks() {
+  int count = 0;
+  for (int i = 0; i < kMaxBleLinks; ++i) count += bleLinks[i] != kNoLink;
+  return count;
+}
+
+// Returns whether anything changed.
+bool setBleLink(uint16_t link, bool listening) {
+  int slot = -1;
+  for (int i = 0; i < kMaxBleLinks; ++i) {
+    if (bleLinks[i] == link) {
+      if (!listening) bleLinks[i] = kNoLink;
+      return !listening;
+    }
+    if (bleLinks[i] == kNoLink) slot = i;
+  }
+  if (!listening || slot < 0) return false;
+  bleLinks[slot] = link;
+  return true;
+}
 
 // Only button presses are sent: MyWhoosh 5.7.0 ignored Gear Set, and the
 // optional status message is left out while we find out what it reacts to.
 
 // Logs what the app tells us, including which actions it says it supports.
-void logIncoming(WiFiClient& app) {
-  uint8_t data[128];
-  const int len = app.read(data, sizeof(data));
-  if (len <= 0) return;
+void logMessage(const char* way, const uint8_t* data, int len) {
   std::string raw, text;
   char buf[4];
   for (int i = 0; i < len; ++i) {
@@ -42,11 +69,31 @@ void logIncoming(WiFiClient& app) {
     raw += buf;
     text += isprint(data[i]) ? static_cast<char>(data[i]) : '.';
   }
-  remote::logf("[%lu] BUTTONS app message: %s'%s'\n", millis(), raw.c_str(), text.c_str());
+  remote::logf("[%lu] BUTTONS %s app message: %s'%s'\n", millis(), way, raw.c_str(), text.c_str());
 }
 
-void serverTask(void*) {
-  while (!remote::servicesStarted()) delay(200);
+void logIncoming(WiFiClient& app) {
+  uint8_t data[128];
+  const int len = app.read(data, sizeof(data));
+  if (len > 0) logMessage("Wi-Fi", data, len);
+}
+
+class BleStateCallbacks : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic*, NimBLEConnInfo& info, uint16_t value) override {
+    if (!setBleLink(info.getConnHandle(), value != 0)) return;
+    remote::logf("[%lu] BUTTONS Bluetooth app %s\n", millis(), value ? "listening" : "gone");
+  }
+} bleStateCallbacks;
+
+class BleWriteCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo&) override {
+    const NimBLEAttValue value = chr->getValue();
+    logMessage("Bluetooth", value.data(), value.size());
+  }
+} bleWriteCallbacks;
+
+void startNetworkService() {
+
   server.begin();
   server.setNoDelay(true);
   MDNS.addService("openbikecontrol", "tcp", kPort);
@@ -55,15 +102,23 @@ void serverTask(void*) {
   id.toLowerCase();
   MDNS.addServiceTxt("openbikecontrol", "tcp", "version", "1");
   MDNS.addServiceTxt("openbikecontrol", "tcp", "id", id.c_str());
-  MDNS.addServiceTxt("openbikecontrol", "tcp", "name", "Shiftling");
-  MDNS.addServiceTxt("openbikecontrol", "tcp", "service-uuids", "d273f680-d548-419d-b9d1-fa0472345229");
+  MDNS.addServiceTxt("openbikecontrol", "tcp", "name", remote::deviceName().c_str());
+  MDNS.addServiceTxt("openbikecontrol", "tcp", "service-uuids", kBleServiceUuid);
   MDNS.addServiceTxt("openbikecontrol", "tcp", "manufacturer", "DIY");
   MDNS.addServiceTxt("openbikecontrol", "tcp", "model", "Shiftling");
   remote::logf("[%lu] BUTTONS OpenBikeControl ready on port %u\n", millis(), kPort);
+}
 
+void serverTask(void*) {
+  bool networkUp = false;
   for (;;) {
+    // Bluetooth works without any network.
+    if (!networkUp && remote::servicesStarted()) {
+      startNetworkService();
+      networkUp = true;
+    }
     int count = 0;
-    for (int i = 0; i < kMaxApps; ++i) {
+    for (int i = 0; networkUp && i < kMaxApps; ++i) {
       if (inUse[i] && !apps[i].connected()) {
         apps[i].stop();
         inUse[i] = false;
@@ -89,17 +144,21 @@ void serverTask(void*) {
     Message message;
     // Waits briefly for a button, which also paces this loop.
     if (xQueueReceive(outgoing, &message, pdMS_TO_TICKS(10)) == pdTRUE) {
+      std::string raw;
+      char buf[4];
+      for (int k = 0; k < message.len; ++k) {
+        snprintf(buf, sizeof(buf), "%02x ", message.data[k]);
+        raw += buf;
+      }
       for (int i = 0; i < kMaxApps; ++i) {
         if (!inUse[i]) continue;
         const size_t written = apps[i].write(message.data, message.len);
-        std::string raw;
-        char buf[4];
-        for (int k = 0; k < message.len; ++k) {
-          snprintf(buf, sizeof(buf), "%02x ", message.data[k]);
-          raw += buf;
-        }
         remote::logf("[%lu] BUTTONS sent %s(%u of %u bytes)\n", millis(), raw.c_str(),
                      static_cast<unsigned>(written), static_cast<unsigned>(message.len));
+      }
+      if (bleState && countBleLinks() > 0) {
+        const bool ok = bleState->notify(message.data, message.len);
+        remote::logf("[%lu] BUTTONS sent %sover Bluetooth: %s\n", millis(), raw.c_str(), ok ? "ok" : "FAILED");
       }
     }
   }
@@ -110,6 +169,20 @@ void serverTask(void*) {
 void begin() {
   outgoing = xQueueCreate(32, sizeof(Message));
   xTaskCreatePinnedToCore(serverTask, "obc", 6144, nullptr, 2, nullptr, 1);
+}
+
+void addBleService(NimBLEServer* bleServer) {
+  NimBLEService* service = bleServer->createService(kBleServiceUuid);
+  bleState = service->createCharacteristic("d273f681-d548-419d-b9d1-fa0472345229",
+                                           NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  const uint8_t nothingPressed[] = {0x01};
+  bleState->setValue(nothingPressed, sizeof(nothingPressed));
+  bleState->setCallbacks(&bleStateCallbacks);
+  // Vibration, which the Ride cannot do for us, and what the app says about itself.
+  for (const char* uuid : {"d273f682-d548-419d-b9d1-fa0472345229", "d273f683-d548-419d-b9d1-fa0472345229"}) {
+    service->createCharacteristic(uuid, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR)
+        ->setCallbacks(&bleWriteCallbacks);
+  }
 }
 
 void update(bool up, bool down, bool select, bool back, bool menu, bool camera, bool steerLeft, bool steerRight,
@@ -125,9 +198,15 @@ void update(bool up, bool down, bool select, bool back, bool menu, bool camera, 
     message.data[message.len++] = kActions[i];
     message.data[message.len++] = now[i] ? 0x01 : 0x00;
   }
-  if (message.len > 1 && appCount > 0) xQueueSend(outgoing, &message, 0);
+  if (message.len > 1 && connectedApps() > 0) xQueueSend(outgoing, &message, 0);
 }
 
-int connectedApps() { return appCount; }
+int connectedApps() { return appCount + countBleLinks(); }
+
+int bluetoothApps() { return countBleLinks(); }
+
+void bleLinkClosed(uint16_t link) {
+  if (setBleLink(link, false)) remote::logf("[%lu] BUTTONS Bluetooth app gone\n", millis());
+}
 
 }  // namespace obc

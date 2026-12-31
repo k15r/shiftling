@@ -9,7 +9,7 @@ small{display:block;color:#9c9c9c;margin-top:4px}a{color:#6aabf1}
 input,select,textarea,button{width:100%;font:inherit;padding:12px;border-radius:10px;border:1px solid #474747;background:#191919;color:inherit}
 input[type=range]{padding:0}textarea{height:130px}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.row button{padding:8px;font-size:15px}
-button{cursor:pointer}button.main{background:#257de0;border-color:#257de0;color:#fff;font-weight:600;margin-top:24px}
+#rename,#reset{margin-top:12px}#reset{border-color:#b3403a;color:#ff9d96}button{cursor:pointer}button.main{background:#257de0;border-color:#257de0;color:#fff;font-weight:600;margin-top:24px}
 </style></head><body>
 <h1>Einstellungen</h1><a href="/">Zur Anzeige</a> · <a href="/wifi">WLAN</a>
 <form id="form">
@@ -23,6 +23,11 @@ button{cursor:pointer}button.main{background:#257de0;border-color:#257de0;color:
 <label for="ftp">FTP in Watt</label><input id="ftp" type="number" min="50" max="600" required><small>Hilfslinie im Leistungsdiagramm.</small>
 <label for="kg">Dein Gewicht in kg</label><input id="kg" type="number" min="30" max="200" required><small>Für geschätzte Geschwindigkeit, Strecke und Höhenmeter in der Anzeige.</small>
 <button class="main">Speichern</button></form><p id="message" role="status"></p>
+<form id="nameForm"><label for="name">Name dieses Geräts</label><input id="name" maxlength="13" autocapitalize="words" autocorrect="off" spellcheck="false">
+<small>So heißt es in der Trainings-App und im Netz: <span id="address"></span>. Buchstaben ohne Umlaute, Ziffern, Leerzeichen, Bindestrich. Leer = Name ab Werk.</small>
+<button id="rename">Umbenennen und neu starten</button></form><p id="nameMessage" role="status"></p>
+<label for="reset">Werkszustand</label><small>Löscht WLAN, Name und alle Einstellungen, z. B. bevor du das Gerät weitergibst. Geht auch am Gerät: BOOT-Taste halten, bis die LED nach 10 Sekunden dauerhaft weiß leuchtet, dann loslassen.</small>
+<button id="reset" type="button">Auf Werkszustand zurücksetzen</button><p id="resetMessage" role="status"></p>
 <script>
 const $=id=>document.getElementById(id);
 const zwift=[7500,8700,9900,11100,12300,13800,15300,16800,18600,20400,22200,24000,26100,28200,30300,32400,34900,37400,39900,42400,45400,48400,51400,54900];
@@ -40,4 +45,18 @@ $('form').onsubmit=async e=>{e.preventDefault();const say=t=>$('message').textCo
   const body=new URLSearchParams({gears:gears.join(',')});for(const k of['start','hill','ftp','kg','arrows'])body.set(k,$(k).value);
   try{const r=await fetch('/api/settings',{method:'POST',headers:{'X-Shiftling':'1'},body});say(r.ok?'Gespeichert und sofort aktiv.':await r.text())}
   catch{say('Der ESP32 antwortet nicht.')}};
+const named=s=>{$('name').value=s.name;$('address').textContent=`http://${s.host}.local`;document.title=s.name+' Einstellungen'};
+fetch('/api/wifi').then(r=>r.json()).then(named).catch(()=>{});
+$('nameForm').onsubmit=async e=>{e.preventDefault();const say=t=>$('nameMessage').textContent=t;
+  if(!confirm('Das Gerät startet neu, die Aufzeichnung der Fahrt geht verloren. In der Trainings-App musst du es eventuell neu auswählen. Umbenennen?'))return;
+  $('rename').disabled=true;
+  try{const r=await fetch('/api/name',{method:'POST',headers:{'X-Shiftling':'1'},body:new URLSearchParams({name:$('name').value.trim()})});
+    if(r.ok){const s=await r.json();named(s);say(`Heißt jetzt „${s.name}“ und startet neu. In etwa 10 Sekunden erreichst du es unter http://${s.host}.local`)}else say(await r.text())}
+  catch{say('Der ESP32 antwortet nicht.')}finally{$('rename').disabled=false}};
+$('reset').onclick=async()=>{const say=t=>$('resetMessage').textContent=t;
+  if(!confirm('WLAN, Name und alle Einstellungen löschen? Danach musst du das Gerät neu einrichten.'))return;
+  $('reset').disabled=true;
+  try{const r=await fetch('/api/reset',{method:'POST',headers:{'X-Shiftling':'1'}});
+    say(r.ok?`Zurückgesetzt. Zum Einrichten verbinde dich mit dem WLAN „${(await r.json()).setup}“, Passwort „shiftling“.`:await r.text())}
+  catch{say('Der ESP32 antwortet nicht.')}finally{$('reset').disabled=false}};
 </script></body></html>

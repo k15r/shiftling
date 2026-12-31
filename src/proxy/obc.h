@@ -1,9 +1,12 @@
-// OpenBikeControl controller over Wi-Fi (mDNS + TCP), so that training apps such
-// as MyWhoosh receive the Ride's buttons.
+// OpenBikeControl controller over Wi-Fi (mDNS + TCP) and Bluetooth, so that
+// training apps receive the Ride's buttons. An app connected both ways gets each
+// message twice, which is harmless: messages carry states, not clicks.
 // Spec (MIT): https://github.com/OpenBikeControl/openbikecontrol-protocol
 #pragma once
 
 #include <stdint.h>
+
+class NimBLEServer;
 
 namespace obc {
 
@@ -22,11 +25,19 @@ enum Action : uint8_t {
 
 void begin();
 
+// Adds the Bluetooth service. Call before the server starts.
+void addBleService(NimBLEServer* server);
+extern const char kBleServiceUuid[];
+
+// Call when a Bluetooth link closes, so that it no longer counts as listening.
+void bleLinkClosed(uint16_t link);
+
 // Reports the current state of all actions; only changes are sent. Meant to be
 // called from a single task and never blocks.
 void update(bool up, bool down, bool select, bool back, bool menu, bool camera, bool steerLeft, bool steerRight,
             bool navLeft, bool navRight);
 
-int connectedApps();
+int connectedApps();     // both ways together
+int bluetoothApps();     // apps listening over Bluetooth
 
 }  // namespace obc
