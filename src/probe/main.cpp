@@ -3,7 +3,10 @@
 // Connects to the KICKR and the left Zwift Ride controller, dumps their GATT
 // tables and logs notifications over USB serial (115200 baud) and Wi-Fi.
 //
-// READ-ONLY for the trainer: apart from enabling notifications, nothing is ever
+// With SHIFT_TEST it also sends a flat road and a small range of virtual gears to
+// the KICKR, driven by the shift buttons.
+//
+// Without it: READ-ONLY for the trainer. Apart from enabling notifications, nothing is ever
 // written to it. The Ride gets only its "RideOn" greeting, without which it
 // does not report buttons.
 #include <Arduino.h>
@@ -14,6 +17,11 @@
 
 #include "../common/remote.h"
 #include "zwift_ride.h"
+#include "zwift_trainer.h"
+
+#ifndef SHIFT_TEST
+#define SHIFT_TEST 0
+#endif
 
 namespace {
 
@@ -24,7 +32,10 @@ struct Peer {
   NimBLEAddress address;
   volatile bool found = false;
   volatile bool connected = false;
+  volatile bool ready = false;  // connected, subscribed and greeted
   volatile uint32_t notifications = 0;
+  // Remembered from discovery: looking it up again takes seconds over the air.
+  NimBLERemoteCharacteristic* zwiftControl = nullptr;
   uint32_t connectedAtMs = 0;
   uint32_t disconnects = 0;
 };
@@ -62,6 +73,7 @@ class ClientCallbacks : public NimBLEClientCallbacks {
     Peer& peer = client == trainer.client ? trainer : ride;
     if (peer.connected) peer.disconnects++;
     peer.connected = false;
+    peer.ready = false;
     peer.found = false;
     remote::logf("[%lu] %s DISCONNECTED reason=%d\n", millis(), peer.tag, reason);
   }
@@ -108,6 +120,24 @@ void decodeIndoorBikeData(const uint8_t* d, size_t len) {
   if ((flags & 0x0004) && pos + 2 <= len) lastCadenceRpm = u16(d + pos) * 0.5f;
 }
 
+// Shifting test. Buttons are counted in the Bluetooth callback and sent from
+// loop(). The gears are a deliberately small part of Zwift's 0.75 to 5.49.
+constexpr uint32_t kGears[] = {18000, 19500, 21000, 22500, 24286, 26000, 28000, 30000, 32000};
+constexpr int kGearCount = sizeof(kGears) / sizeof(kGears[0]);
+constexpr int kMiddleGear = 4;
+constexpr uint32_t kHarderMask = 0x4000 | 0x1000 | 0x2000;  // POWERUP_R, SHIFT_*_R
+constexpr uint32_t kEasierMask = 0x0400 | 0x0100 | 0x0200;  // POWERUP_L, SHIFT_*_L
+constexpr uint32_t kResetMask = 0x0020;                     // B
+volatile int gear = kMiddleGear;
+volatile bool shiftingActive = false;
+
+void onButtonsPressed(uint32_t newlyPressed) {
+  if (!SHIFT_TEST || !shiftingActive) return;
+  if (newlyPressed & kHarderMask) gear = min<int>(int(gear) + 1, kGearCount - 1);
+  if (newlyPressed & kEasierMask) gear = max<int>(int(gear) - 1, 0);
+  if (newlyPressed & kResetMask) gear = kMiddleGear;
+}
+
 void decodeRide(const uint8_t* d, size_t len) {
   zwift_ride::Keypad keypad;
   if (!zwift_ride::parseKeypad(d, len, keypad)) return;
@@ -127,6 +157,7 @@ void decodeRide(const uint8_t* d, size_t len) {
   }
   const uint32_t pressed = keypad.pressed;
   if (pressed == lastPressed) return;
+  onButtonsPressed(pressed & ~lastPressed);
   lastPressed = pressed;
   if (pressed) {
     lastPress = pressed;
@@ -151,7 +182,8 @@ void onNotify(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool i
   // The Ride also gets a sample budget per message type, so idle messages
   // cannot use up the samples before a button is pressed.
   std::string key = std::string(peer.tag) + uuid.toString();
-  if (&peer == &ride && len) key += static_cast<char>(data[0]);
+  const bool zwiftMessage = uuid == NimBLEUUID("00000002-19ca-4651-86e5-fa29dcdd09d1");
+  if ((&peer == &ride || zwiftMessage) && len) key += static_cast<char>(data[0]);
   if (rawLogged[key]++ < kRawSamplesPerCharacteristic) {
     remote::logf("[%lu] %s %s %s: %s\n", millis(), peer.tag, isNotify ? "NOTIFY" : "INDICATE",
                   uuid.toString().c_str(), hex(data, len).c_str());
@@ -163,10 +195,13 @@ void onNotify(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool i
 }
 
 void dumpAndSubscribe(Peer& peer) {
+  const NimBLEUUID zwiftControl("00000003-19ca-4651-86e5-fa29dcdd09d1");
+  peer.zwiftControl = nullptr;
   remote::logf("==== %s GATT table, mtu=%d ====\n", peer.tag, peer.client->getMTU());
   for (auto* svc : peer.client->getServices(true)) {
     remote::logf("SERVICE %s\n", svc->getUUID().toString().c_str());
     for (auto* chr : svc->getCharacteristics(true)) {
+      if (chr->getUUID() == zwiftControl) peer.zwiftControl = chr;
       remote::logf("  CHAR %s [%s%s%s%s%s]\n", chr->getUUID().toString().c_str(),
                     chr->canRead() ? "read " : "", chr->canWrite() ? "write " : "",
                     chr->canWriteNoResponse() ? "writeNR " : "", chr->canNotify() ? "notify " : "",
@@ -188,19 +223,48 @@ void dumpAndSubscribe(Peer& peer) {
   remote::logf("==== end %s ====\n", peer.tag);
 }
 
-void greetRide() {
-  const NimBLEUUID controlPoint("00000003-19ca-4651-86e5-fa29dcdd09d1");
-  for (auto* svc : ride.client->getServices(false)) {
-    if (auto* chr = svc->getCharacteristic(controlPoint)) {
-      const bool ok = chr->writeValue(reinterpret_cast<const uint8_t*>("RideOn"), 6, chr->canWrite());
-      remote::logf("RIDE greeting on service %s: %s\n", svc->getUUID().toString().c_str(),
-                    ok ? "sent" : "FAILED");
-      return;
-    }
-  }
-  remote::logf("RIDE greeting: control characteristic not found\n");
+bool sendZwift(Peer& peer, const char* what, const uint8_t* data, size_t len) {
+  auto* chr = peer.connected ? peer.zwiftControl : nullptr;
+  const bool ok = chr && chr->writeValue(data, len, chr->canWrite());
+  remote::logf("[%lu] %s SEND %s: %s%s\n", millis(), peer.tag, what, hex(data, len).c_str(),
+               ok ? "ok" : "FAILED");
+  return ok;
 }
 
+bool greet(Peer& peer) {
+  return sendZwift(peer, "greeting", reinterpret_cast<const uint8_t*>("RideOn"), 6);
+}
+
+// Runs from loop(). Starts once both devices are ready and stops sending as
+// soon as either one is lost.
+void runShiftTest() {
+  static int sentGear = -1;
+  if (!trainer.ready || !ride.ready) {
+    if (shiftingActive) remote::logf("[%lu] SHIFT stopped: device lost\n", millis());
+    shiftingActive = false;
+    return;
+  }
+  uint8_t command[zwift_trainer::kMaxCommand];
+  if (!shiftingActive) {
+    static uint32_t lastTryMs = 0;
+    if (lastTryMs && millis() - lastTryMs < 5000) return;
+    lastTryMs = millis();
+    if (!greet(trainer)) return;
+    delay(500);
+    if (!sendZwift(trainer, "flat road", command, zwift_trainer::encodeSimulation(command, 0))) return;
+    delay(200);
+    gear = kMiddleGear;
+    sentGear = -1;
+    shiftingActive = true;
+  }
+  const int wanted = gear;
+  if (wanted != sentGear &&
+      sendZwift(trainer, "gear", command, zwift_trainer::encodeGear(command, kGears[wanted]))) {
+    sentGear = wanted;
+    remote::logf("[%lu] SHIFT gear %d/%d ratio %.2f (power=%dW cadence=%.1f)\n", millis(), wanted + 1,
+                 kGearCount, kGears[wanted] / 10000.0, int(lastPowerW), float(lastCadenceRpm));
+  }
+}
 void connectPeer(Peer& peer) {
   remote::logf("[%lu] %s connecting to %s\n", millis(), peer.tag, peer.address.toString().c_str());
   if (!peer.client) {
@@ -230,7 +294,8 @@ void connectPeer(Peer& peer) {
   peer.connected = true;
   peer.connectedAtMs = millis();
   dumpAndSubscribe(peer);
-  if (&peer == &ride && peer.connected) greetRide();
+  if (&peer == &ride && peer.connected) greet(peer);
+  peer.ready = peer.connected;
 }
 
 void printStatus(const Peer& peer) {
@@ -243,6 +308,11 @@ void printStatus(const Peer& peer) {
 std::string statusText() {
   const int power = lastPowerW;
   const float cadence = lastCadenceRpm;
+  char gearText[48] = "shifting off";
+  if (shiftingActive) {
+    snprintf(gearText, sizeof(gearText), "%d of %d (ratio %.2f)", int(gear) + 1, kGearCount,
+             kGears[gear] / 10000.0);
+  }
   char buf[320];
   std::string buttons;
   for (const auto& b : zwift_ride::kButtons) {
@@ -250,11 +320,11 @@ std::string statusText() {
   }
   snprintf(buf, sizeof(buf),
            "KICKR: %s (drops: %lu)\nZwift Ride: %s (drops: %lu)\n\nPower: %d W\nCadence: %.0f rpm\n"
-           "Last button: %s\nPaddles: left %d, right %d (furthest: %d, %d)\n\nRunning for %lu s",
+           "Gear: %s\nLast button: %s\nPaddles: left %d, right %d (furthest: %d, %d)\n\nRunning for %lu s",
            trainer.connected ? "connected" : "searching...",
            static_cast<unsigned long>(trainer.disconnects), ride.connected ? "connected" : "searching...",
            static_cast<unsigned long>(ride.disconnects), max(power, 0), max(cadence, 0.0f),
-           buttons.empty() ? "none yet" : buttons.c_str(), paddle[0], paddle[1], paddlePeak[0],
+           gearText, buttons.empty() ? "none yet" : buttons.c_str(), paddle[0], paddle[1], paddlePeak[0],
            paddlePeak[1], millis() / 1000);
   return buf;
 }
@@ -286,7 +356,8 @@ void setup() {
   remote::setStatusProvider(statusText);
   remote::begin();
   xTaskCreate(ledTask, "led", 3072, nullptr, 1, nullptr);
-  remote::logf("\nroguebike probe (read-only) | psram=%u heap=%u\n", ESP.getPsramSize(), ESP.getFreeHeap());
+  remote::logf("\nroguebike %s | psram=%u heap=%u\n",
+               SHIFT_TEST ? "SHIFT TEST" : "probe (read-only)", ESP.getPsramSize(), ESP.getFreeHeap());
   NimBLEDevice::init("roguebike-probe");
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setScanCallbacks(&scanCallbacks, false);
@@ -305,10 +376,13 @@ void loop() {
     scan->start(5000, false, true);
   }
 
+  if (SHIFT_TEST) runShiftTest();
+
   static uint32_t lastStatusMs = 0;
-  if (millis() - lastStatusMs >= 2000) {
+  if (millis() - lastStatusMs >= (SHIFT_TEST ? 500 : 2000)) {
     lastStatusMs = millis();
-    remote::logf("[%lu] STATUS power=%dW cadence=%.1frpm", millis(), lastPowerW, lastCadenceRpm);
+    remote::logf("[%lu] STATUS gear=%d power=%dW cadence=%.1frpm", millis(), shiftingActive ? gear + 1 : 0,
+                 lastPowerW, lastCadenceRpm);
     printStatus(trainer);
     printStatus(ride);
     remote::logf(" | adverts=%lu heap=%u\n", static_cast<unsigned long>(advertisementsSeen), ESP.getFreeHeap());
