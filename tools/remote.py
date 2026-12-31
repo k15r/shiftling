@@ -41,7 +41,7 @@ def follow_log(host, seconds, path):
 
 
 def update(host, path):
-    boundary = "roguebike-firmware"
+    boundary = "shiftling-firmware"
     body = (
         f'--{boundary}\r\nContent-Disposition: form-data; name="firmware"; filename="firmware.bin"\r\n'
         "Content-Type: application/octet-stream\r\n\r\n"

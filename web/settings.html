@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="de"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>RogueBike Einstellungen</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Shiftling Einstellungen</title>
 <style>
 :root{color-scheme:dark}*{box-sizing:border-box}
 body{margin:0 auto;max-width:520px;padding:20px 16px;background:#0b0b0b;color:#efefef;font:17px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -38,6 +38,6 @@ fetch('/api/settings').then(r=>r.json()).then(s=>{show(s.gears);for(const k of['
 $('form').onsubmit=async e=>{e.preventDefault();const say=t=>$('message').textContent=t,gears=parse();
   if(gears.some(g=>!Number.isFinite(g)))return say('Bei den Gängen steht etwas, das keine Zahl ist.');
   const body=new URLSearchParams({gears:gears.join(',')});for(const k of['start','hill','ftp','kg','arrows'])body.set(k,$(k).value);
-  try{const r=await fetch('/api/settings',{method:'POST',headers:{'X-RogueBike':'1'},body});say(r.ok?'Gespeichert und sofort aktiv.':await r.text())}
+  try{const r=await fetch('/api/settings',{method:'POST',headers:{'X-Shiftling':'1'},body});say(r.ok?'Gespeichert und sofort aktiv.':await r.text())}
   catch{say('Der ESP32 antwortet nicht.')}};
 </script></body></html>

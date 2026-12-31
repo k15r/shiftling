@@ -2,7 +2,7 @@
 //
 //   Zwift Ride --BLE--> ESP32 <--BLE--> KICKR CORE 2
 //                         ^
-//                         BLE, as FTMS trainer "RogueBike"
+//                         BLE, as FTMS trainer "Shiftling"
 //                         v
 //                     training app
 //
@@ -23,7 +23,7 @@
 
 namespace {
 
-constexpr char kDeviceName[] = "RogueBike";
+constexpr char kDeviceName[] = "Shiftling";
 
 // Grade limits in 0.01 %, whatever the app asks for.
 constexpr int kMinGrade = -1000;
@@ -441,7 +441,7 @@ std::string statusText() {
            "Gear: %d of %d (ratio %.2f)\nRoad: %.1f %%\nPower: %d W\nCadence: %.0f rpm\n\nRunning for %lu s",
            trainer.ready ? "ready" : "searching...", static_cast<unsigned long>(trainer.drops),
            ride.ready ? "ready" : "searching...", static_cast<unsigned long>(ride.drops),
-           appConnected ? "connected" : "waiting, pair \"RogueBike\"", static_cast<unsigned long>(appDrops),
+           appConnected ? "connected" : "waiting, pair \"Shiftling\"", static_cast<unsigned long>(appDrops),
            obc::connectedApps() ? "connected" : "not connected", int(rideBattery), int(wantedGear) + 1, s.gearCount, s.gears[wantedGear] / 10000.0, appGrade / 100.0, power, cadence,
            millis() / 1000);
   return buf;
@@ -588,7 +588,7 @@ void setup() {
   remote::setStatusProvider(statusText);
   remote::setRoutes(addRoutes);
   remote::begin();
-  remote::logf("\nroguebike PROXY | psram=%u heap=%u reset=%d\n", ESP.getPsramSize(), ESP.getFreeHeap(),
+  remote::logf("\nshiftling PROXY | psram=%u heap=%u reset=%d\n", ESP.getPsramSize(), ESP.getFreeHeap(),
                esp_reset_reason());
   xTaskCreate(rideTask, "ride", 4096, nullptr, 1, nullptr);
   xTaskCreate(ledTask, "led", 3072, nullptr, 1, nullptr);

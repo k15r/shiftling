@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="de"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>RogueBike WLAN</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Shiftling WLAN</title>
 <style>
 :root{color-scheme:dark}*{box-sizing:border-box}
 body{margin:0 auto;max-width:520px;padding:20px 16px;background:#0b0b0b;color:#efefef;font:17px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -45,13 +45,13 @@ $('scan').onclick=scan;
 $('show').onchange=e=>$('password').type=e.target.checked?'text':'password';
 $('form').onsubmit=async e=>{e.preventDefault();$('save').disabled=true;const say=t=>$('message').textContent=t;
   try{
-    const r=await fetch('/api/wifi',{method:'POST',headers:{'X-RogueBike':'1'},body:new URLSearchParams(new FormData($('form')))});
+    const r=await fetch('/api/wifi',{method:'POST',headers:{'X-Shiftling':'1'},body:new URLSearchParams(new FormData($('form')))});
     if(!r.ok){say(await r.text());return}
     say('Verbinde … das dauert bis zu 30 Sekunden.');
     for(let i=0;i<20;i++){await sleep(2000);let s;try{s=await state()}catch{continue}
-      if(s.state==='joined'){say(`Geschafft! Wechsle jetzt zurück ins WLAN „${s.ssid}“ und öffne http://${s.ip} oder http://roguebike.local`);$('password').value='';return}
+      if(s.state==='joined'){say(`Geschafft! Wechsle jetzt zurück ins WLAN „${s.ssid}“ und öffne http://${s.ip} oder http://shiftling.local`);$('password').value='';return}
       if(s.state==='failed'){say('Das hat nicht geklappt. Stimmt das Passwort? Das bisherige WLAN bleibt gespeichert.');return}}
-    say('Keine Antwort mehr. Hat dein Gerät das WLAN gewechselt? Dann probier http://roguebike.local');
+    say('Keine Antwort mehr. Hat dein Gerät das WLAN gewechselt? Dann probier http://shiftling.local');
   }catch{say('Der ESP32 antwortet nicht.')}finally{$('save').disabled=false}};
 state().catch(()=>$('state').textContent='Der ESP32 antwortet nicht.');scan();
 </script></body></html>

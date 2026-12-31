@@ -17,7 +17,7 @@ namespace {
 
 constexpr size_t kRingSize = 2 * 1024 * 1024;
 constexpr size_t kMaxChunk = 16 * 1024;
-constexpr char kHostname[] = "roguebike";
+constexpr char kHostname[] = "shiftling";
 
 char* ring = nullptr;
 char* chunk = nullptr;
@@ -31,8 +31,8 @@ void (*addProgramRoutes)(WebServer&) = nullptr;
 
 // Phones refuse passwords shorter than 8 characters. This one is no secret: it
 // only keeps the home network's password from being typed over an open network.
-constexpr char kSetupSsid[] = "RogueBike-Setup";
-constexpr char kSetupPassword[] = "roguebike";
+constexpr char kSetupSsid[] = "Shiftling-Setup";
+constexpr char kSetupPassword[] = "shiftling";
 constexpr int kBootButton = 0;
 constexpr uint32_t kOfflineBeforeSetupMs = 60000;
 constexpr uint32_t kManualSetupMs = 10 * 60000;
@@ -57,7 +57,7 @@ volatile bool setupOpen = false;
 extern const char kWifiPage[] asm("_binary_web_wifi_html_start");
 
 constexpr char kStatusPage[] = R"html(<!doctype html><meta charset="utf-8">
-<meta name="viewport" content="width=device-width"><title>roguebike</title>
+<meta name="viewport" content="width=device-width"><title>shiftling</title>
 <style>body{background:#111;color:#eee;font:22px/1.6 system-ui;padding:16px}pre{font:inherit;white-space:pre-wrap}</style>
 <pre id="s">Loading...</pre><script>
 const s=document.getElementById('s');
@@ -328,7 +328,7 @@ void webTask(void*) {
   // Modem sleep stays on (the default): sharing the radio with BLE needs it.
   if (active.ssid.length()) startJoin(active);
 
-  static const char* headers[] = {"X-Token", "X-RogueBike"};
+  static const char* headers[] = {"X-Token", "X-Shiftling"};
   server.collectHeaders(headers, 2);
   if (addProgramRoutes) addProgramRoutes(server);
   server.on("/", HTTP_GET, [] { server.send(200, "text/html", kStatusPage); });
@@ -377,7 +377,7 @@ void setRoutes(void (*addRoutes)(WebServer&)) { addProgramRoutes = addRoutes; }
 bool setupNetworkOpen() { return setupOpen; }
 
 bool requireOwnPage(WebServer& request) {
-  if (request.header("X-RogueBike").length()) return true;
+  if (request.header("X-Shiftling").length()) return true;
   request.send(403, "text/plain", "forbidden\n");
   return false;
 }

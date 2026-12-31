@@ -1,8 +1,8 @@
 <!doctype html>
 <html lang="de"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>RogueBike</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Shiftling</title>
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black"><meta name="apple-mobile-web-app-title" content="RogueBike">
+<meta name="apple-mobile-web-app-status-bar-style" content="black"><meta name="apple-mobile-web-app-title" content="Shiftling">
 <style>
 :root{color-scheme:dark;--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--power:#338ced;--road:#e76624;--good:#0aac23;--warn:#fbb315}
 *{box-sizing:border-box;margin:0}
@@ -119,6 +119,6 @@ async function tick(){
 for(const b of document.querySelectorAll('[data-min]')){const set=()=>document.querySelectorAll('[data-min]').forEach(o=>o.setAttribute('aria-pressed',+o.dataset.min===minutes));
   b.onclick=()=>{minutes=+b.dataset.min;set();draw()};set()}
 for(const id in hover){const cv=$(id);cv.onpointermove=cv.onpointerdown=e=>{hover[id]=e.offsetX;draw()};cv.onpointerleave=()=>{hover[id]=null;draw()}}
-$('reset').onclick=async()=>{if(confirm('Aufzeichnung löschen und neue Fahrt beginnen?'))try{await fetch('/api/ride/reset',{method:'POST',headers:{'X-RogueBike':'1'}})}catch{}};
+$('reset').onclick=async()=>{if(confirm('Aufzeichnung löschen und neue Fahrt beginnen?'))try{await fetch('/api/ride/reset',{method:'POST',headers:{'X-Shiftling':'1'}})}catch{}};
 addEventListener('resize',draw);draw();tick();
 </script></body></html>

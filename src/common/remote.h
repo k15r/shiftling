@@ -11,7 +11,7 @@
 //
 // /log and /update need the X-Token header (REMOTE_TOKEN in secrets.h).
 //
-// Without a working network the board opens its own, "RogueBike-Setup". Holding
+// Without a working network the board opens its own, "Shiftling-Setup". Holding
 // the BOOT button for 3 s opens it too.
 #pragma once
 
@@ -34,7 +34,7 @@ void setStatusProvider(std::string (*provider)());
 // the web task, as are all handlers. Set before begin().
 void setRoutes(void (*addRoutes)(WebServer& server));
 
-// Requests that change something must carry the X-RogueBike header. Browsers do
+// Requests that change something must carry the X-Shiftling header. Browsers do
 // not let other websites send it, so they cannot change settings behind our
 // back. Answers the request and returns false if it is missing.
 bool requireOwnPage(WebServer& server);

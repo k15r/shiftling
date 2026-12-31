@@ -30,7 +30,7 @@ http.createServer((req, res) => {
     res.setHeader('Content-Type', 'text/html');
     return res.end(fs.readFileSync(path.join(web, pages[url.pathname])));
   }
-  if (req.method === 'POST' && !req.headers['x-roguebike']) { res.statusCode = 403; return res.end('forbidden'); }
+  if (req.method === 'POST' && !req.headers['x-shiftling']) { res.statusCode = 403; return res.end('forbidden'); }
   if (url.pathname === '/api/live') {
     const s = samples[samples.length - 1] || {w: 0, c: 0, g: 0, gear: 12};
     return json({ride, samples: samples.length, seconds: samples.length, gear: s.gear, gears: gears.length,

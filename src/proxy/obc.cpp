@@ -55,10 +55,10 @@ void serverTask(void*) {
   id.toLowerCase();
   MDNS.addServiceTxt("openbikecontrol", "tcp", "version", "1");
   MDNS.addServiceTxt("openbikecontrol", "tcp", "id", id.c_str());
-  MDNS.addServiceTxt("openbikecontrol", "tcp", "name", "RogueBike");
+  MDNS.addServiceTxt("openbikecontrol", "tcp", "name", "Shiftling");
   MDNS.addServiceTxt("openbikecontrol", "tcp", "service-uuids", "d273f680-d548-419d-b9d1-fa0472345229");
   MDNS.addServiceTxt("openbikecontrol", "tcp", "manufacturer", "DIY");
-  MDNS.addServiceTxt("openbikecontrol", "tcp", "model", "RogueBike");
+  MDNS.addServiceTxt("openbikecontrol", "tcp", "model", "Shiftling");
   remote::logf("[%lu] BUTTONS OpenBikeControl ready on port %u\n", millis(), kPort);
 
   for (;;) {

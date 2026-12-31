@@ -356,9 +356,9 @@ void setup() {
   remote::setStatusProvider(statusText);
   remote::begin();
   xTaskCreate(ledTask, "led", 3072, nullptr, 1, nullptr);
-  remote::logf("\nroguebike %s | psram=%u heap=%u\n",
+  remote::logf("\nshiftling %s | psram=%u heap=%u\n",
                SHIFT_TEST ? "SHIFT TEST" : "probe (read-only)", ESP.getPsramSize(), ESP.getFreeHeap());
-  NimBLEDevice::init("roguebike-probe");
+  NimBLEDevice::init("shiftling-probe");
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setScanCallbacks(&scanCallbacks, false);
   scan->setActiveScan(true);
