@@ -15,6 +15,7 @@ namespace remote {
 void begin();  // starts logging and, if an SSID is configured, Wi-Fi
 void logf(const char* format, ...) __attribute__((format(printf, 1, 2)));
 bool wifiConnected();
+bool servicesStarted();  // true once mDNS and the web server are up
 
 // Supplies the plain text shown on the status page. Called from the web task.
 void setStatusProvider(std::string (*provider)());

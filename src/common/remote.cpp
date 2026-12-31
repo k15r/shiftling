@@ -22,6 +22,7 @@ size_t totalWritten = 0;  // absolute offset of the next byte
 SemaphoreHandle_t lock = nullptr;
 WebServer server(80);
 bool updateAllowed = false;
+volatile bool servicesUp = false;
 std::string (*statusProvider)() = nullptr;
 
 constexpr char kStatusPage[] = R"html(<!doctype html><meta charset="utf-8">
@@ -135,6 +136,7 @@ void wifiTask(void*) {
           MDNS.addService("http", "tcp", 80);
           server.begin();
           started = true;
+          servicesUp = true;
         }
       } else {
         logf("[%lu] WIFI disconnected\n", millis());
@@ -148,6 +150,8 @@ void wifiTask(void*) {
 }  // namespace
 
 void setStatusProvider(std::string (*provider)()) { statusProvider = provider; }
+
+bool servicesStarted() { return servicesUp; }
 
 bool wifiConnected() { return WiFi.status() == WL_CONNECTED; }
 

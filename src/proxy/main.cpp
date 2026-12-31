@@ -15,6 +15,7 @@
 #include <string>
 
 #include "../common/remote.h"
+#include "obc.h"
 #include "zwift_ride.h"
 #include "zwift_trainer.h"
 
@@ -48,6 +49,8 @@ const NimBLEUUID kPowerMeasurement(static_cast<uint16_t>(0x2A63));
 const NimBLEUUID kPowerFeature(static_cast<uint16_t>(0x2A65));
 const NimBLEUUID kSensorLocation(static_cast<uint16_t>(0x2A5D));
 const NimBLEUUID kDeviceInfo(static_cast<uint16_t>(0x180A));
+const NimBLEUUID kBattery(static_cast<uint16_t>(0x180F));
+const NimBLEUUID kBatteryLevel(static_cast<uint16_t>(0x2A19));
 const NimBLEUUID kZwiftNew(static_cast<uint16_t>(0xFC82));
 const NimBLEUUID kZwiftOld("00000001-19ca-4651-86e5-fa29dcdd09d1");
 const NimBLEUUID kZwiftNotify("00000002-19ca-4651-86e5-fa29dcdd09d1");
@@ -95,6 +98,7 @@ volatile int lastPowerW = 0;
 volatile float lastCadenceRpm = 0;
 volatile uint32_t lastPressed = 0;
 volatile uint32_t lastPressMs = 0;
+volatile int rideBattery = -1;  // percent, left controller
 
 std::string hex(const uint8_t* data, size_t len) {
   std::string out;
@@ -107,6 +111,13 @@ std::string hex(const uint8_t* data, size_t len) {
 }
 
 uint16_t u16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+
+void setRideBattery(int percent, const char* source) {
+  if (percent == rideBattery) return;
+  remote::logf("[%lu] BATTERY %d%% (was %d%%, from %s)\n", millis(), percent, int(rideBattery), source);
+  rideBattery = percent;
+  obc::setBattery(percent);
+}
 
 // ---------------------------------------------------------------- app side
 
@@ -243,7 +254,10 @@ class ClientCallbacks : public NimBLEClientCallbacks {
     peer.connected = false;
     peer.ready = false;
     peer.found = false;
-    if (&peer == &ride) lastPressed = 0;
+    if (&peer == &ride) {
+      lastPressed = 0;
+      obc::update(false, false, false, false, false, false, false, false);  // release everything
+    }
     remote::logf("[%lu] %s disconnected reason=%d\n", millis(), peer.tag, reason);
   }
 } clientCallbacks;
@@ -264,9 +278,21 @@ class ScanCallbacks : public NimBLEScanCallbacks {
   }
 } scanCallbacks;
 
+// Everything except the shift buttons goes to the app: gears stay with us, so
+// nothing can shift twice. A paddle counts as pulled in either direction and
+// lets go at a lower value, so that it cannot flicker.
+void updateAppButtons(const zwift_ride::Keypad& keypad) {
+  static bool pulled[2] = {};
+  for (int i = 0; i < 2; ++i) pulled[i] = abs(keypad.analog[i]) >= (pulled[i] ? 25 : 45);
+  const uint32_t p = keypad.pressed;
+  obc::update(p & 0x02, p & 0x08, p & 0x10, p & 0x20, p & 0x40, p & 0x80, (p & 0x01) || pulled[0],
+              (p & 0x04) || pulled[1]);
+}
+
 void onRideMessage(const uint8_t* d, size_t len) {
   zwift_ride::Keypad keypad;
   if (!zwift_ride::parseKeypad(d, len, keypad)) return;
+  updateAppButtons(keypad);
   const uint32_t newlyPressed = keypad.pressed & ~lastPressed;
   lastPressed = keypad.pressed;
   if (!newlyPressed) return;
@@ -281,6 +307,14 @@ void onNotify(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool) 
   peer.notifications = peer.notifications + 1;
   const NimBLEUUID& uuid = chr->getUUID();
   if (&peer == &ride) {
+    if (uuid == kBatteryLevel && len >= 1) setRideBattery(data[0], "battery service");
+    if (uuid == kZwiftNotify && len >= 3 && data[0] == 0x19) {
+      // Periodic message that seems to carry the battery level: log changes.
+      static std::string lastRaw;
+      const std::string raw = hex(data, len);
+      if (raw != lastRaw) remote::logf("[%lu] BATTERY? message %s\n", millis(), raw.c_str());
+      lastRaw = raw;
+    }
     if (uuid == kZwiftNotify) onRideMessage(data, len);
   } else if (uuid == kPowerMeasurement) {
     if (len >= 4) lastPowerW = static_cast<int16_t>(u16(data + 2));
@@ -326,6 +360,10 @@ bool setUpPeer(Peer& peer) {
     ok = subscribe(peer, kCyclingPower, kPowerMeasurement) && subscribe(peer, kFtms, kIndoorBikeData);
   }
   if (!ok || !sendZwift(peer, reinterpret_cast<const uint8_t*>("RideOn"), 6)) return false;
+  if (&peer == &ride && subscribe(peer, kBattery, kBatteryLevel)) {
+    const NimBLEAttValue level = peer.client->getService(kBattery)->getCharacteristic(kBatteryLevel)->readValue();
+    if (level.size() >= 1) setRideBattery(level.data()[0], "battery service");
+  }
   delay(300);  // let the greeting settle before the first command
   return peer.connected;
 }
@@ -366,6 +404,7 @@ void updateTrainer() {
   uint8_t command[zwift_trainer::kMaxCommand];
   const int gear = wantedGear;
   const int grade = wantedGrade;
+  obc::setGear(gear + 1);
   // First the road, then the gear, as in the verified shifting test.
   if (grade != sentGrade && (sentGrade == INT32_MAX || millis() - lastGradeMs >= kMinSendIntervalMs)) {
     lastGradeMs = millis();
@@ -387,12 +426,12 @@ std::string statusText() {
   const int power = lastPowerW;
   const float cadence = lastCadenceRpm;
   snprintf(buf, sizeof(buf),
-           "KICKR: %s (drops: %lu)\nZwift Ride: %s (drops: %lu)\nTraining app: %s (drops: %lu)\n\n"
+           "KICKR: %s (drops: %lu)\nZwift Ride: %s (drops: %lu)\nTraining app: %s (drops: %lu)\nButtons in app: %s\nLeft controller battery: %d %%\n\n"
            "Gear: %d of %d (ratio %.2f)\nRoad: %.1f %%\nPower: %d W\nCadence: %.0f rpm\n\nRunning for %lu s",
            trainer.ready ? "ready" : "searching...", static_cast<unsigned long>(trainer.drops),
            ride.ready ? "ready" : "searching...", static_cast<unsigned long>(ride.drops),
            appConnected ? "connected" : "waiting, pair \"RogueBike\"", static_cast<unsigned long>(appDrops),
-           int(wantedGear) + 1, kGearCount, kGears[wantedGear] / 10000.0, wantedGrade / 100.0, power, cadence,
+           obc::connectedApps() ? "connected" : "not connected", int(rideBattery), int(wantedGear) + 1, kGearCount, kGears[wantedGear] / 10000.0, wantedGrade / 100.0, power, cadence,
            millis() / 1000);
   return buf;
 }
@@ -425,6 +464,7 @@ void setup() {
   remote::logf("\nroguebike PROXY | psram=%u heap=%u\n", ESP.getPsramSize(), ESP.getFreeHeap());
   xTaskCreate(ledTask, "led", 3072, nullptr, 1, nullptr);
   controlReplies = xQueueCreate(16, sizeof(ControlReply));
+  obc::begin();
 
   NimBLEDevice::init(kDeviceName);
   startAppServer();
