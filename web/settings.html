@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>RogueBike Einstellungen</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0 auto;max-width:520px;padding:20px 16px;background:#0b0b0b;color:#efefef;font:17px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+h1{font-size:24px;margin:0 0 8px}label{display:block;margin:20px 0 6px;font-weight:600}
+small{display:block;color:#9c9c9c;margin-top:4px}a{color:#6aabf1}
+input,select,textarea,button{width:100%;font:inherit;padding:12px;border-radius:10px;border:1px solid #474747;background:#191919;color:inherit}
+input[type=range]{padding:0}textarea{height:130px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.row button{padding:8px;font-size:15px}
+button{cursor:pointer}button.main{background:#257de0;border-color:#257de0;color:#fff;font-weight:600;margin-top:24px}
+</style></head><body>
+<h1>Einstellungen</h1><a href="/">Zur Anzeige</a> · <a href="/wifi">WLAN</a>
+<form id="form">
+<label for="gears">Gänge</label><textarea id="gears" spellcheck="false" inputmode="decimal"></textarea>
+<small>Übersetzungen von leicht nach schwer, durch Leerzeichen getrennt. 2 bis 30 Stück, 0,75 bis 5,49. <span id="count"></span></small>
+<div class="row"><button type="button" id="zwift">24 Gänge (Zwift)</button><button type="button" id="twelve">12 Gänge (große Stufen)</button></div>
+<label for="start">Startgang</label><input id="start" type="number" min="1" max="30" required>
+<label for="hill">Steigung am Trainer: <output id="hillOut"></output></label><input id="hill" type="range" min="0" max="100" step="5">
+<small>100 % = so steil, wie die App es vorgibt. Weniger macht Berge leichter zu treten.</small>
+<label for="arrows">Pfeiltasten links/rechts</label><select id="arrows"><option value="navigate">Navigieren (für Abzweigungen, noch ungetestet)</option><option value="steer">Lenken, wie die Paddles</option></select>
+<label for="ftp">FTP in Watt</label><input id="ftp" type="number" min="50" max="600" required><small>Hilfslinie im Leistungsdiagramm.</small>
+<label for="kg">Dein Gewicht in kg</label><input id="kg" type="number" min="30" max="200" required><small>Für geschätzte Geschwindigkeit, Strecke und Höhenmeter in der Anzeige.</small>
+<button class="main">Speichern</button></form><p id="message" role="status"></p>
+<script>
+const $=id=>document.getElementById(id);
+const zwift=[7500,8700,9900,11100,12300,13800,15300,16800,18600,20400,22200,24000,26100,28200,30300,32400,34900,37400,39900,42400,45400,48400,51400,54900];
+const show=list=>{$('gears').value=list.map(g=>(g/1e4).toLocaleString('de-DE',{minimumFractionDigits:2,maximumFractionDigits:4})).join('  ');count()};
+const parse=()=>$('gears').value.split(/[\s;]+/).map(t=>t.replace(/,$/,'').replace(',','.')).filter(Boolean).map(t=>Math.round(Number(t)*1e4));
+const count=()=>$('count').textContent=`Aktuell: ${parse().length}`;
+const hill=()=>$('hillOut').textContent=$('hill').value+' %';
+$('gears').oninput=count;$('hill').oninput=hill;
+$('zwift').onclick=()=>{show(zwift);$('start').value=12};
+$('twelve').onclick=()=>{show([...zwift.filter((_,i)=>i%2===0).slice(0,11),54900]);$('start').value=6};
+fetch('/api/settings').then(r=>r.json()).then(s=>{show(s.gears);for(const k of['start','hill','ftp','kg','arrows'])$(k).value=s[k];hill()})
+  .catch(()=>$('message').textContent='Der ESP32 antwortet nicht.');
+$('form').onsubmit=async e=>{e.preventDefault();const say=t=>$('message').textContent=t,gears=parse();
+  if(gears.some(g=>!Number.isFinite(g)))return say('Bei den Gängen steht etwas, das keine Zahl ist.');
+  const body=new URLSearchParams({gears:gears.join(',')});for(const k of['start','hill','ftp','kg','arrows'])body.set(k,$(k).value);
+  try{const r=await fetch('/api/settings',{method:'POST',headers:{'X-RogueBike':'1'},body});say(r.ok?'Gespeichert und sofort aktiv.':await r.text())}
+  catch{say('Der ESP32 antwortet nicht.')}};
+</script></body></html>

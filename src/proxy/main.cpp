@@ -16,6 +16,8 @@
 
 #include "../common/remote.h"
 #include "obc.h"
+#include "ride_log.h"
+#include "settings.h"
 #include "zwift_ride.h"
 #include "zwift_trainer.h"
 
@@ -27,13 +29,7 @@ constexpr char kDeviceName[] = "RogueBike";
 constexpr int kMinGrade = -1000;
 constexpr int kMaxGrade = 1500;
 constexpr uint32_t kMinSendIntervalMs = 200;
-
-// Gear ratios x10000: 24 gears over Zwift's 0.75 to 5.49 range.
-constexpr uint32_t kGears[] = {7500,  8700,  9900,  11100, 12300, 13800, 15300, 16800,
-                               18600, 20400, 22200, 24000, 26100, 28200, 30300, 32400,
-                               34900, 37400, 39900, 42400, 45400, 48400, 51400, 54900};
-constexpr int kGearCount = sizeof(kGears) / sizeof(kGears[0]);
-constexpr int kStartGear = 11;
+constexpr int kBikeKg = 8;
 
 // Shift and power-up buttons: right side harder, left side easier.
 constexpr uint32_t kHarderMask = 0x1000 | 0x2000 | 0x4000;
@@ -90,12 +86,17 @@ struct ControlReply {
 };
 QueueHandle_t controlReplies = nullptr;
 
-// Wanted trainer state, set in Bluetooth callbacks and sent from loop().
-volatile int wantedGrade = 0;
-volatile int wantedGear = kStartGear;
+// Set in Bluetooth callbacks; loop() passes grade and gear to the trainer.
+volatile int appGrade = 0;  // 0.01 %, as the app sent it
+volatile float appHeadwind = 0;
+volatile float appCrr = 0.004f;
+volatile float appCw = 0.51f;
+volatile int wantedGear = 0;  // 0-based
 
 volatile int lastPowerW = 0;
+volatile uint32_t lastPowerMs = 0;
 volatile float lastCadenceRpm = 0;
+volatile uint32_t lastCadenceMs = 0;
 volatile uint32_t lastPressed = 0;
 volatile uint32_t lastPressMs = 0;
 volatile int rideBattery = -1;  // percent, left controller
@@ -111,6 +112,10 @@ std::string hex(const uint8_t* data, size_t len) {
 }
 
 uint16_t u16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+
+// Zero once the KICKR has stopped reporting.
+int currentPower() { return trainer.ready && millis() - lastPowerMs < 3000 ? lastPowerW : 0; }
+int currentCadence() { return trainer.ready && millis() - lastCadenceMs < 3000 ? lroundf(lastCadenceRpm) : 0; }
 
 void setRideBattery(int percent, const char* source) {
   if (percent == rideBattery) return;
@@ -128,7 +133,7 @@ class AppServerCallbacks : public NimBLEServerCallbacks {
   void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
     appConnected = false;
     appDrops = appDrops + 1;
-    wantedGrade = 0;  // back to a flat road
+    appGrade = 0;  // back to a flat road
     remote::logf("[%lu] APP disconnected reason=%d, road set to flat\n", millis(), reason);
   }
 } appServerCallbacks;
@@ -143,7 +148,7 @@ class AppControlCallbacks : public NimBLECharacteristicCallbacks {
       case 0x00:  // request control
         break;
       case 0x01:  // reset
-        wantedGrade = 0;
+        appGrade = 0;
         reply.status[0] = 0x01;
         reply.statusLen = 1;
         break;
@@ -152,7 +157,7 @@ class AppControlCallbacks : public NimBLECharacteristicCallbacks {
         reply.statusLen = 1;
         break;
       case 0x08:  // stop or pause
-        wantedGrade = 0;
+        appGrade = 0;
         reply.status[0] = 0x02;
         reply.status[1] = value.size() > 1 ? d[1] : 0x01;
         reply.statusLen = 2;
@@ -162,8 +167,10 @@ class AppControlCallbacks : public NimBLECharacteristicCallbacks {
           reply.result = 0x03;  // invalid parameter
           break;
         }
-        const int grade = static_cast<int16_t>(u16(d + 3));
-        wantedGrade = constrain(grade, kMinGrade, kMaxGrade);
+        appHeadwind = static_cast<int16_t>(u16(d + 1)) * 0.001f;
+        appGrade = static_cast<int16_t>(u16(d + 3));
+        appCrr = d[5] * 0.0001f;
+        appCw = d[6] * 0.01f;
         appGradeCommands = appGradeCommands + 1;
         reply.status[0] = 0x12;
         memcpy(reply.status + 1, d + 1, 6);
@@ -284,8 +291,11 @@ void updateAppButtons(const zwift_ride::Keypad& keypad) {
   static bool pulled[2] = {};
   for (int i = 0; i < 2; ++i) pulled[i] = abs(keypad.analog[i]) >= (pulled[i] ? 25 : 45);
   const uint32_t p = keypad.pressed;
-  obc::update(p & 0x02, p & 0x08, p & 0x10, p & 0x20, p & 0x40, p & 0x80, pulled[0], pulled[1],
-              p & 0x01, p & 0x04);
+  const bool left = p & 0x01;
+  const bool right = p & 0x04;
+  const bool navigate = settings::get().arrowsNavigate;
+  obc::update(p & 0x02, p & 0x08, p & 0x10, p & 0x20, p & 0x40, p & 0x80, pulled[0] || (left && !navigate),
+              pulled[1] || (right && !navigate), left && navigate, right && navigate);
 }
 
 void onRideMessage(const uint8_t* d, size_t len) {
@@ -297,7 +307,7 @@ void onRideMessage(const uint8_t* d, size_t len) {
   if (!newlyPressed) return;
   lastPressMs = millis();
   const int gear = wantedGear;
-  if (newlyPressed & kHarderMask) wantedGear = min(gear + 1, kGearCount - 1);
+  if (newlyPressed & kHarderMask) wantedGear = min(gear + 1, settings::get().gearCount - 1);
   if (newlyPressed & kEasierMask) wantedGear = max(gear - 1, 0);
 }
 
@@ -316,13 +326,13 @@ void onNotify(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool) 
     }
     if (uuid == kZwiftNotify) onRideMessage(data, len);
   } else if (uuid == kPowerMeasurement) {
-    if (len >= 4) lastPowerW = static_cast<int16_t>(u16(data + 2));
+    if (len >= 4) lastPowerW = static_cast<int16_t>(u16(data + 2)), lastPowerMs = millis();
     if (appConnected) appPower->notify(data, len);
   } else if (uuid == kIndoorBikeData) {
     // Flag bit 0 clear = speed present; bit 1 = average speed; bit 2 = cadence.
     const uint16_t flags = len >= 2 ? u16(data) : 0;
     const size_t pos = 2 + (flags & 1 ? 0 : 2) + (flags & 2 ? 2 : 0);
-    if ((flags & 4) && pos + 2 <= len) lastCadenceRpm = u16(data + pos) * 0.5f;
+    if ((flags & 4) && pos + 2 <= len) lastCadenceRpm = u16(data + pos) * 0.5f, lastCadenceMs = millis();
     if (appConnected) appBikeData->notify(data, len);
   }
 }
@@ -393,25 +403,27 @@ void connectPeer(Peer& peer) {
 // Sends grade and gear when they change, and both after every (re)connection.
 void updateTrainer() {
   static int sentGrade = INT32_MAX;
-  static int sentGear = -1;
+  static uint32_t sentRatio = 0;
   static uint32_t lastGradeMs = 0;
   if (!trainer.ready) {
     sentGrade = INT32_MAX;
-    sentGear = -1;
+    sentRatio = 0;
     return;
   }
   uint8_t command[zwift_trainer::kMaxCommand];
   const int gear = wantedGear;
-  const int grade = wantedGrade;
+  const settings::Settings s = settings::get();
+  const uint32_t ratio = s.gears[gear];
+  const int grade = constrain(appGrade * s.hillPercent / 100, kMinGrade, kMaxGrade);
   // First the road, then the gear, as in the verified shifting test.
   if (grade != sentGrade && (sentGrade == INT32_MAX || millis() - lastGradeMs >= kMinSendIntervalMs)) {
     lastGradeMs = millis();
     if (sendZwift(trainer, command, zwift_trainer::encodeSimulation(command, grade))) sentGrade = grade;
   }
-  if (gear != sentGear && sentGrade != INT32_MAX) {
-    if (sendZwift(trainer, command, zwift_trainer::encodeGear(command, kGears[gear]))) {
-      sentGear = gear;
-      remote::logf("[%lu] GEAR %d ratio=%.2f grade=%.2f%%\n", millis(), gear + 1, kGears[gear] / 10000.0,
+  if (ratio != sentRatio && sentGrade != INT32_MAX) {
+    if (sendZwift(trainer, command, zwift_trainer::encodeGear(command, ratio))) {
+      sentRatio = ratio;
+      remote::logf("[%lu] GEAR %d ratio=%.2f grade=%.2f%%\n", millis(), gear + 1, ratio / 10000.0,
                    grade / 100.0);
     }
   }
@@ -420,7 +432,8 @@ void updateTrainer() {
 // ------------------------------------------------------------------ status
 
 std::string statusText() {
-  char buf[360];
+  const settings::Settings s = settings::get();
+  char buf[420];
   const int power = lastPowerW;
   const float cadence = lastCadenceRpm;
   snprintf(buf, sizeof(buf),
@@ -429,13 +442,122 @@ std::string statusText() {
            trainer.ready ? "ready" : "searching...", static_cast<unsigned long>(trainer.drops),
            ride.ready ? "ready" : "searching...", static_cast<unsigned long>(ride.drops),
            appConnected ? "connected" : "waiting, pair \"RogueBike\"", static_cast<unsigned long>(appDrops),
-           obc::connectedApps() ? "connected" : "not connected", int(rideBattery), int(wantedGear) + 1, kGearCount, kGears[wantedGear] / 10000.0, wantedGrade / 100.0, power, cadence,
+           obc::connectedApps() ? "connected" : "not connected", int(rideBattery), int(wantedGear) + 1, s.gearCount, s.gears[wantedGear] / 10000.0, appGrade / 100.0, power, cadence,
            millis() / 1000);
   return buf;
 }
 
+// --------------------------------------------------------------- web pages
+
+extern const char kHudPage[] asm("_binary_web_hud_html_start");
+extern const char kSettingsPage[] asm("_binary_web_settings_html_start");
+
+void handleLive(WebServer& server) {
+  const settings::Settings s = settings::get();
+  const ride_log::Totals t = ride_log::totals();
+  const int gear = wantedGear;
+  char json[640];
+  snprintf(json, sizeof(json),
+           "{\"ride\":%lu,\"samples\":%lu,\"seconds\":%lu,\"gear\":%d,\"gears\":%d,\"ratio\":%.2f,"
+           "\"power\":%d,\"cadence\":%d,\"grade\":%.2f,\"speed\":%.1f,\"distance\":%.0f,\"climb\":%.0f,"
+           "\"kj\":%.0f,\"average\":%.0f,\"ftp\":%d,\"kickr\":%s,\"controls\":%s,\"app\":%s,"
+           "\"buttons\":%s,\"battery\":%d}",
+           static_cast<unsigned long>(t.rideId), static_cast<unsigned long>(t.samples),
+           static_cast<unsigned long>(t.seconds), gear + 1, s.gearCount, s.gears[gear] / 10000.0,
+           currentPower(), currentCadence(), appGrade / 100.0, t.speed * 3.6, t.distanceM, t.climbM,
+           t.energyJ / 1000, t.seconds ? t.energyJ / t.seconds : 0.0f, s.ftpWatts,
+           trainer.ready ? "true" : "false", ride.ready ? "true" : "false", appConnected ? "true" : "false",
+           obc::connectedApps() ? "true" : "false", int(rideBattery));
+  server.send(200, "application/json", json);
+}
+
+// Samples from ?from=N on, in several parts if there are many.
+void handleHistory(WebServer& server) {
+  constexpr size_t kMaxSamples = 1200;
+  static ride_log::Sample* part =
+      static_cast<ride_log::Sample*>(ps_malloc(kMaxSamples * sizeof(ride_log::Sample)));
+  if (!part) return server.send(500, "text/plain", "no memory");
+  const size_t count = ride_log::copySamples(strtoul(server.arg("from").c_str(), nullptr, 10), part, kMaxSamples);
+  const size_t bytes = count * sizeof(ride_log::Sample);
+  server.setContentLength(bytes);
+  server.send(200, "application/octet-stream", "");
+  if (bytes) server.sendContent(reinterpret_cast<const char*>(part), bytes);
+}
+
+void handleGetSettings(WebServer& server) {
+  const settings::Settings s = settings::get();
+  std::string json = "{\"gears\":[";
+  for (int i = 0; i < s.gearCount; ++i) json += (i ? "," : "") + std::to_string(s.gears[i]);
+  json += "],\"start\":" + std::to_string(s.startGear) + ",\"hill\":" + std::to_string(s.hillPercent) +
+          ",\"ftp\":" + std::to_string(s.ftpWatts) + ",\"kg\":" + std::to_string(s.riderKg) +
+          ",\"arrows\":\"" + (s.arrowsNavigate ? "navigate" : "steer") + "\"}";
+  server.send(200, "application/json", json.c_str());
+}
+
+void handleSetSettings(WebServer& server) {
+  if (!remote::requireOwnPage(server)) return;
+  settings::Settings s;
+  // Gear ratios x10000, separated by commas.
+  s.gearCount = 0;
+  const String gears = server.arg("gears");
+  const char* p = gears.c_str();
+  while (*p) {
+    char* end;
+    const uint32_t ratio = strtoul(p, &end, 10);
+    if (end == p || s.gearCount == settings::kMaxGears) {
+      s.gearCount = 0;  // refused below
+      break;
+    }
+    s.gears[s.gearCount++] = ratio;
+    p = *end == ',' ? end + 1 : end;
+  }
+  s.startGear = server.arg("start").toInt();
+  s.hillPercent = server.arg("hill").toInt();
+  s.ftpWatts = server.arg("ftp").toInt();
+  s.riderKg = server.arg("kg").toInt();
+  s.arrowsNavigate = server.arg("arrows") != "steer";
+  const std::string problem = settings::set(s);
+  if (!problem.empty()) return server.send(400, "text/plain; charset=utf-8", problem.c_str());
+  wantedGear = min(int(wantedGear), s.gearCount - 1);  // the list may be shorter now
+  remote::logf("[%lu] SETTINGS saved: %d gears, start %d, hills %d%%, arrows %s\n", millis(), s.gearCount,
+               s.startGear, s.hillPercent, s.arrowsNavigate ? "navigate" : "steer");
+  server.send(200, "text/plain", "ok");
+}
+
+void addRoutes(WebServer& server) {
+  server.on("/", HTTP_GET, [&server] { server.send_P(200, "text/html", kHudPage); });
+  server.on("/settings", HTTP_GET, [&server] { server.send_P(200, "text/html", kSettingsPage); });
+  server.on("/api/live", HTTP_GET, [&server] { handleLive(server); });
+  server.on("/api/history", HTTP_GET, [&server] { handleHistory(server); });
+  server.on("/api/settings", HTTP_GET, [&server] { handleGetSettings(server); });
+  server.on("/api/settings", HTTP_POST, [&server] { handleSetSettings(server); });
+  server.on("/api/ride/reset", HTTP_POST, [&server] {
+    if (!remote::requireOwnPage(server)) return;
+    ride_log::reset();
+    server.send(200, "text/plain", "ok");
+  });
+}
+
+void rideTask(void*) {
+  TickType_t wake = xTaskGetTickCount();
+  for (;;) {
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(1000));
+    ride_log::Input in;
+    in.powerW = currentPower();
+    in.cadence = currentCadence();
+    in.gear = wantedGear + 1;
+    in.massKg = settings::get().riderKg + kBikeKg;
+    in.road.gradePercent = appGrade / 100.0f;
+    in.road.headwind = appHeadwind;
+    in.road.crr = appCrr;
+    in.road.cw = appCw;
+    ride_log::tick(in, 1.0f);
+  }
+}
+
 // Red = nothing, blue = KICKR only, purple = Ride only, green = both ready,
-// turquoise = app connected too, white flash = button, blinking = no Wi-Fi.
+// turquoise = app connected too, white flash = button, blinking = no Wi-Fi,
+// yellow = our own Wi-Fi setup network is open.
 void ledTask(void*) {
   for (;;) {
     uint8_t r = 0, g = 0, b = 0;
@@ -444,7 +566,10 @@ void ledTask(void*) {
     else if (ride.ready) r = 25, b = 25;
     else r = 30;
     if (lastPressMs && millis() - lastPressMs < 200) r = g = b = 60;
-    if (!remote::wifiConnected() && (millis() / 400) % 2) r = g = b = 0;
+    if ((millis() / 400) % 2) {
+      if (remote::setupNetworkOpen()) r = 40, g = 25, b = 0;
+      else if (!remote::wifiConnected()) r = g = b = 0;
+    }
     neopixelWrite(48, r, g, b);
     neopixelWrite(38, r, g, b);
     delay(50);
@@ -457,9 +582,15 @@ void setup() {
   Serial.setTxBufferSize(4096);
   Serial.begin(115200);
   delay(300);
+  settings::begin();
+  wantedGear = settings::get().startGear - 1;
+  ride_log::begin();
   remote::setStatusProvider(statusText);
+  remote::setRoutes(addRoutes);
   remote::begin();
-  remote::logf("\nroguebike PROXY | psram=%u heap=%u\n", ESP.getPsramSize(), ESP.getFreeHeap());
+  remote::logf("\nroguebike PROXY | psram=%u heap=%u reset=%d\n", ESP.getPsramSize(), ESP.getFreeHeap(),
+               esp_reset_reason());
+  xTaskCreate(rideTask, "ride", 4096, nullptr, 1, nullptr);
   xTaskCreate(ledTask, "led", 3072, nullptr, 1, nullptr);
   controlReplies = xQueueCreate(16, sizeof(ControlReply));
   obc::begin();
@@ -503,7 +634,7 @@ void loop() {
                  "notif=%lu/%lu gradecmds=%lu heap=%u\n",
                  millis(), trainer.ready, ride.ready, appConnected, static_cast<unsigned long>(trainer.drops),
                  static_cast<unsigned long>(ride.drops), static_cast<unsigned long>(appDrops), wantedGear + 1,
-                 wantedGrade / 100.0, lastPowerW, lastCadenceRpm,
+                 appGrade / 100.0, lastPowerW, lastCadenceRpm,
                  static_cast<unsigned long>(trainer.notifications),
                  static_cast<unsigned long>(ride.notifications), static_cast<unsigned long>(appGradeCommands),
                  ESP.getFreeHeap());

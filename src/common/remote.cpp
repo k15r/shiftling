@@ -1,7 +1,9 @@
 #include "remote.h"
 
 #include <Arduino.h>
+#include <DNSServer.h>
 #include <ESPmDNS.h>
+#include <Preferences.h>
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -24,6 +26,34 @@ WebServer server(80);
 bool updateAllowed = false;
 volatile bool servicesUp = false;
 std::string (*statusProvider)() = nullptr;
+void (*addProgramRoutes)(WebServer&) = nullptr;
+
+// Phones refuse passwords shorter than 8 characters. This one is no secret: it
+// only keeps the home network's password from being typed over an open network.
+constexpr char kSetupSsid[] = "RogueBike-Setup";
+constexpr char kSetupPassword[] = "roguebike";
+constexpr int kBootButton = 0;
+constexpr uint32_t kOfflineBeforeSetupMs = 60000;
+constexpr uint32_t kManualSetupMs = 10 * 60000;
+constexpr uint32_t kJoinTimeoutMs = 25000;
+
+struct Credentials {
+  String ssid;
+  String password;
+};
+enum class Join { kIdle, kRequested, kTrying, kJoined, kFailed };
+
+DNSServer dns;
+Credentials active;     // known network
+Credentials candidate;  // being tried
+Join joinState = Join::kIdle;
+uint32_t joinSinceMs = 0;
+uint32_t lastOnlineMs = 0;
+uint32_t lastRetryMs = 0;
+uint32_t keepSetupUntilMs = 0;
+volatile bool setupOpen = false;
+
+extern const char kWifiPage[] asm("_binary_web_wifi_html_start");
 
 constexpr char kStatusPage[] = R"html(<!doctype html><meta charset="utf-8">
 <meta name="viewport" content="width=device-width"><title>roguebike</title>
@@ -82,7 +112,184 @@ void handleUpdateDone() {
   ESP.restart();
 }
 
-void wifiTask(void*) {
+// ------------------------------------------------------------------- Wi-Fi
+// Everything here runs in the web task only, so it needs no locking.
+
+String wifiState() {
+  switch (joinState) {
+    case Join::kTrying: return "trying";
+    case Join::kFailed: return "failed";
+    case Join::kJoined: return "joined";
+    default: return "idle";
+  }
+}
+
+void startJoin(const Credentials& network) {
+  WiFi.begin(network.ssid.c_str(), network.password.length() ? network.password.c_str() : nullptr);
+}
+
+void openSetupNetwork(const char* why) {
+  if (setupOpen) return;
+  // Searching for the home network hops channels, which would throw phones out
+  // of ours: from here on manageWifi() retries, and only while nobody is on.
+  WiFi.setAutoReconnect(false);
+  if (!wifiConnected()) WiFi.disconnect();
+  WiFi.mode(WIFI_AP_STA);
+  const bool ok = WiFi.softAP(kSetupSsid, kSetupPassword);
+  dns.start(53, "*", WiFi.softAPIP());
+  setupOpen = true;
+  lastRetryMs = millis();
+  logf("[%lu] WIFI setup network opened (%s): %s\n", millis(), why, ok ? "ok" : "FAILED");
+}
+
+void closeSetupNetwork() {
+  dns.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.setAutoReconnect(true);
+  setupOpen = false;
+  logf("[%lu] WIFI setup network closed\n", millis());
+}
+
+// New credentials are kept only once they have worked.
+void manageJoin() {
+  if (joinState == Join::kRequested) {
+    if (millis() - joinSinceMs < 500) return;  // let the answer reach the browser
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect();
+    delay(200);
+    startJoin(candidate);
+    joinState = Join::kTrying;
+    joinSinceMs = millis();
+    logf("[%lu] WIFI trying the new network\n", millis());
+  } else if (joinState == Join::kTrying && millis() - joinSinceMs > 1500) {
+    if (wifiConnected() && WiFi.SSID() == candidate.ssid) {
+      active = candidate;
+      Preferences prefs;
+      prefs.begin("wifi", false);
+      prefs.putString("ssid", active.ssid);
+      prefs.putString("password", active.password);
+      prefs.end();
+      joinState = Join::kJoined;
+      if (!setupOpen) WiFi.setAutoReconnect(true);
+      logf("[%lu] WIFI new network works, saved\n", millis());
+    } else if (millis() - joinSinceMs > kJoinTimeoutMs) {
+      joinState = Join::kFailed;
+      logf("[%lu] WIFI new network failed, keeping the old one\n", millis());
+      WiFi.disconnect();
+      delay(200);
+      if (!setupOpen) WiFi.setAutoReconnect(true);
+      if (active.ssid.length()) startJoin(active);
+      lastRetryMs = millis();
+    }
+  }
+}
+
+void manageWifi() {
+  const uint32_t now = millis();
+  const bool connected = wifiConnected();
+  if (connected) lastOnlineMs = now;
+  manageJoin();
+  const bool joining = joinState == Join::kRequested || joinState == Join::kTrying;
+
+  static uint32_t bootHeldSinceMs = 0;
+  if (digitalRead(kBootButton) == HIGH) bootHeldSinceMs = 0;
+  else if (!bootHeldSinceMs) bootHeldSinceMs = now;
+  else if (now - bootHeldSinceMs > 3000) {
+    openSetupNetwork("BOOT button");
+    keepSetupUntilMs = now + kManualSetupMs;
+  }
+
+  if (!setupOpen && !joining) {
+    if (active.ssid.isEmpty()) openSetupNetwork("no network configured");
+    else if (now - lastOnlineMs > kOfflineBeforeSetupMs) openSetupNetwork("home network not reachable");
+  }
+  if (!setupOpen || joining) return;
+  const bool visitors = WiFi.softAPgetStationNum() > 0;
+  if (!connected && !visitors && active.ssid.length() && now - lastRetryMs > 30000) {
+    lastRetryMs = now;
+    startJoin(active);
+  }
+  static uint32_t idleSinceMs = 0;
+  if (!connected || visitors) idleSinceMs = now;
+  if (now - idleSinceMs > 60000 && static_cast<int32_t>(now - keepSetupUntilMs) > 0) closeSetupNetwork();
+}
+
+void handleWifiState() {
+  std::string json = "{\"connected\":";
+  json += wifiConnected() ? "true" : "false";
+  json += ",\"ssid\":" + jsonString((wifiConnected() ? WiFi.SSID() : active.ssid).c_str());
+  json += ",\"ip\":" + jsonString(wifiConnected() ? WiFi.localIP().toString().c_str() : "");
+  json += ",\"rssi\":" + std::to_string(wifiConnected() ? WiFi.RSSI() : 0);
+  json += ",\"setup\":";
+  json += setupOpen ? "true" : "false";
+  json += ",\"state\":" + jsonString(joinState == Join::kRequested ? "trying" : wifiState().c_str()) + "}";
+  server.send(200, "application/json", json.c_str());
+}
+
+void handleWifiJoin() {
+  if (!requireOwnPage(server)) return;
+  const String ssid = server.arg("ssid");
+  const String password = server.arg("password");
+  if (ssid.isEmpty() || ssid.length() > 32) {
+    return server.send(400, "text/plain; charset=utf-8", "Bitte ein WLAN auswählen.");
+  }
+  if (password.length() && (password.length() < 8 || password.length() > 63)) {
+    return server.send(400, "text/plain; charset=utf-8", "Das Passwort muss 8 bis 63 Zeichen lang sein.");
+  }
+  candidate = {ssid, password};
+  joinState = Join::kRequested;
+  joinSinceMs = millis();
+  server.send(202, "text/plain", "ok");
+}
+
+void handleWifiScan() {
+  int count = WiFi.scanComplete();
+  if (server.hasArg("start") && count != WIFI_SCAN_RUNNING) {
+    WiFi.scanDelete();
+    WiFi.scanNetworks(true);
+    count = WIFI_SCAN_RUNNING;
+  }
+  std::string json = count == WIFI_SCAN_RUNNING ? "{\"scanning\":true" : "{\"scanning\":false";
+  json += ",\"networks\":[";
+  bool first = true;
+  for (int i = 0; i < count; ++i) {
+    bool skip = WiFi.SSID(i).isEmpty();
+    // The same name from several access points: list the strongest only.
+    for (int k = 0; k < count && !skip; ++k) {
+      if (k == i || WiFi.SSID(k) != WiFi.SSID(i)) continue;
+      skip = WiFi.RSSI(k) > WiFi.RSSI(i) || (WiFi.RSSI(k) == WiFi.RSSI(i) && k < i);
+    }
+    if (skip) continue;
+    if (!first) json += ",";
+    first = false;
+    json += "{\"ssid\":" + jsonString(WiFi.SSID(i).c_str()) + ",\"rssi\":" + std::to_string(WiFi.RSSI(i)) +
+            ",\"open\":" + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "true" : "false") + "}";
+  }
+  server.send(200, "application/json", (json + "]}").c_str());
+}
+
+// Phones look for a known address when they join a network. Sending them to the
+// setup page makes them open it by themselves.
+void handleNotFound() {
+  if (setupOpen && server.client().localIP() == WiFi.softAPIP()) {
+    server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/wifi");
+    return server.send(302, "text/plain", "");
+  }
+  server.send(404, "text/plain", "not found\n");
+}
+
+void loadCredentials() {
+  Preferences prefs;
+  prefs.begin("wifi", false);
+  active = {prefs.getString("ssid", ""), prefs.getString("password", "")};
+  prefs.end();
+  if (active.ssid.isEmpty()) active = {WIFI_SSID, WIFI_PASSWORD};
+}
+
+void webTask(void*) {
+  loadCredentials();
+  pinMode(kBootButton, INPUT_PULLUP);
+  WiFi.persistent(false);  // we store the credentials ourselves
   WiFi.setHostname(kHostname);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -94,55 +301,48 @@ void wifiTask(void*) {
       },
       ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
-  // Report whether the configured network is visible, without logging names.
-  const int networks = WiFi.scanNetworks(false, true);
-  int matches = 0;
-  for (int i = 0; i < networks; ++i) {
-    if (WiFi.SSID(i) != WIFI_SSID) continue;
-    matches++;
-    logf("WIFI configured network seen: channel=%d rssi=%d auth=%d\n", WiFi.channel(i), WiFi.RSSI(i),
-         WiFi.encryptionType(i));
-  }
-  logf("WIFI scan: %d networks, %d matching the configured name\n", networks, matches);
-  WiFi.scanDelete();
-
   // Several access points can share the name: join the strongest, not the first.
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-
   // Modem sleep stays on (the default): sharing the radio with BLE needs it.
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  if (active.ssid.length()) startJoin(active);
 
-  static const char* headers[] = {"X-Token"};
-  server.collectHeaders(headers, 1);
+  static const char* headers[] = {"X-Token", "X-RogueBike"};
+  server.collectHeaders(headers, 2);
+  if (addProgramRoutes) addProgramRoutes(server);
   server.on("/", HTTP_GET, [] { server.send(200, "text/html", kStatusPage); });
   server.on("/status", HTTP_GET, [] {
     server.send(200, "text/plain; charset=utf-8", statusProvider ? statusProvider().c_str() : "no status");
   });
+  server.on("/wifi", HTTP_GET, [] { server.send_P(200, "text/html", kWifiPage); });
+  server.on("/api/wifi", HTTP_GET, handleWifiState);
+  server.on("/api/wifi", HTTP_POST, handleWifiJoin);
+  server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
   server.on("/log", HTTP_GET, handleLog);
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateData);
+  server.onNotFound(handleNotFound);
+  server.begin();
 
   bool wasConnected = false;
-  bool started = false;
   for (;;) {
+    manageWifi();
     const bool connected = wifiConnected();
     if (connected != wasConnected) {
       wasConnected = connected;
       if (connected) {
         logf("[%lu] WIFI connected ip=%s rssi=%d\n", millis(), WiFi.localIP().toString().c_str(),
              WiFi.RSSI());
-        if (!started) {
+        if (!servicesUp) {
           MDNS.begin(kHostname);
           MDNS.addService("http", "tcp", 80);
-          server.begin();
-          started = true;
           servicesUp = true;
         }
       } else {
         logf("[%lu] WIFI disconnected\n", millis());
       }
     }
-    if (started) server.handleClient();
+    if (setupOpen) dns.processNextRequest();
+    server.handleClient();
     delay(5);
   }
 }
@@ -150,6 +350,33 @@ void wifiTask(void*) {
 }  // namespace
 
 void setStatusProvider(std::string (*provider)()) { statusProvider = provider; }
+
+void setRoutes(void (*addRoutes)(WebServer&)) { addProgramRoutes = addRoutes; }
+
+bool setupNetworkOpen() { return setupOpen; }
+
+bool requireOwnPage(WebServer& request) {
+  if (request.header("X-RogueBike").length()) return true;
+  request.send(403, "text/plain", "forbidden\n");
+  return false;
+}
+
+std::string jsonString(const std::string& text) {
+  std::string out = "\"";
+  for (const char c : text) {
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += c;
+    } else if (static_cast<uint8_t>(c) < 0x20) {
+      char buf[8];
+      snprintf(buf, sizeof(buf), "\\u%04x", c);
+      out += buf;
+    } else {
+      out += c;
+    }
+  }
+  return out + "\"";
+}
 
 bool servicesStarted() { return servicesUp; }
 
@@ -189,11 +416,7 @@ void begin() {
     Serial.println("PSRAM allocation failed: Wi-Fi log disabled");
     return;
   }
-  if (strlen(WIFI_SSID) == 0) {
-    logf("WIFI not configured (include/secrets.h)\n");
-    return;
-  }
-  xTaskCreatePinnedToCore(wifiTask, "remote", 8192, nullptr, 1, nullptr, 1);
+  xTaskCreatePinnedToCore(webTask, "remote", 8192, nullptr, 1, nullptr, 1);
 }
 
 }  // namespace remote

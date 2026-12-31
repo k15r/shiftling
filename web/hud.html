@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>RogueBike</title>
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black"><meta name="apple-mobile-web-app-title" content="RogueBike">
+<style>
+:root{color-scheme:dark;--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--power:#338ced;--road:#e76624;--good:#0aac23;--warn:#fbb315}
+*{box-sizing:border-box;margin:0}
+body{background:var(--page);color:var(--ink);font:15px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100dvh;
+  display:grid;grid-template-rows:auto auto minmax(150px,1fr) minmax(150px,1fr) auto;gap:8px;max-width:1200px;margin:0 auto;
+  padding:max(8px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left))}
+header,footer{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--ink2);font-size:13px;align-items:center}
+header span::before{content:"○ "}header span.on::before{content:"● ";color:var(--good)}
+#problem{color:var(--ink);font-weight:600}#problem:not(:empty)::before{content:"▲ ";color:var(--warn)}
+.card{background:var(--surface);border-radius:12px;padding:10px 12px;min-width:0}
+#numbers{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+#gearCard{grid-row:span 2;display:flex;flex-direction:column;justify-content:space-between}
+.label{color:var(--ink2);font-size:13px}
+.value{font-size:clamp(26px,7vw,44px);font-weight:600;line-height:1.1;white-space:nowrap}.value small{font-size:.45em;font-weight:400;color:var(--ink2)}
+#gear{font-size:clamp(60px,19vw,150px);font-weight:700;line-height:.95}
+#gearBar{display:flex;gap:2px;height:8px}#gearBar i{flex:1;border-radius:2px;background:var(--grid)}#gearBar i.on{background:var(--ink)}
+.chart{display:flex;flex-direction:column}.chart>div:first-child{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.plot{position:relative;flex:1;min-height:110px}canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:pan-y}
+button,footer a{font:inherit;color:var(--ink);background:none;border:1px solid var(--axis);border-radius:8px;padding:6px 12px;cursor:pointer;text-decoration:none}
+button[aria-pressed=true]{background:var(--grid)}
+@media (orientation:landscape) and (min-width:640px){
+  body{height:100dvh;grid-template-columns:1fr 1fr;grid-template-rows:auto minmax(0,1fr) minmax(0,1fr) auto}header,footer{grid-column:1/-1}
+  #numbers{grid-row:2/4;grid-auto-rows:minmax(0,1fr)}.card{padding:6px 10px}.plot{min-height:0}.chart button{padding:2px 10px}
+  #gear{font-size:min(9.5vw,34vh)}.value{font-size:clamp(20px,3.1vw,42px)}}
+</style></head><body>
+<header><span id="kickr">KICKR</span><span id="controls">Zwift Ride</span><span id="app">MyWhoosh</span><span id="buttons">Tasten</span><b id="problem" role="status"></b></header>
+<section id="numbers">
+  <div class="card" id="gearCard"><div class="label">Gang</div><div id="gear">–</div><div><div id="gearBar"></div><div class="label" id="ratio">&nbsp;</div></div></div>
+  <div class="card"><div class="label">Leistung</div><div class="value"><span id="power">–</span> <small>W</small></div></div>
+  <div class="card"><div class="label">Trittfrequenz</div><div class="value"><span id="cadence">–</span> <small>/min</small></div></div>
+  <div class="card"><div class="label">Steigung</div><div class="value"><span id="grade">–</span> <small>%</small></div></div>
+  <div class="card"><div class="label">Tempo ca.</div><div class="value"><span id="speed">–</span> <small>km/h</small></div></div>
+  <div class="card"><div class="label">Zeit</div><div class="value" id="time">–</div></div>
+  <div class="card"><div class="label">Strecke ca.</div><div class="value"><span id="distance">–</span> <small>km</small></div></div>
+  <div class="card"><div class="label">Schnitt</div><div class="value"><span id="average">–</span> <small>W</small></div></div>
+</section>
+<section class="card chart"><div><span class="label" id="powerInfo">Leistung in Watt</span><span style="white-space:nowrap"><button data-min="5">5′</button> <button data-min="20">20′</button> <button data-min="0">Alles</button></span></div><div class="plot"><canvas id="powerPlot" role="img" aria-label="Leistung über die Zeit"></canvas></div></section>
+<section class="card chart"><div><span class="label" id="roadInfo">Gefahrenes Höhenprofil</span></div><div class="plot"><canvas id="roadPlot" role="img" aria-label="Gefahrenes Höhenprofil"></canvas></div></section>
+<footer><button id="reset">Neue Fahrt</button><a href="/settings">Einstellungen</a><a href="/wifi">WLAN</a><span id="battery"></span></footer>
+<script>
+const $=id=>document.getElementById(id),css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const C={};for(const k of['surface','ink','ink2','grid','axis','power','road'])C[k]=css('--'+k);
+const num=(v,d=0)=>v.toLocaleString('de-DE',{minimumFractionDigits:d,maximumFractionDigits:d});
+const clock=s=>{const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=String(Math.floor(s%60)).padStart(2,'0');return h?`${h}:${String(m).padStart(2,'0')}:${x}`:`${m}:${x}`};
+let ride=null,ftp=200,data=[],minutes=5;                       // data: {km, m, w, g}
+const hover={powerPlot:null,roadPlot:null};
+
+function niceStep(range,ticks){const raw=range/ticks,p=10**Math.floor(Math.log10(raw)),f=raw/p;return(f<=1?1:f<=2?2:f<=5?5:10)*p}
+
+// One line with a light fill. points: [x, y], ascending in x.
+function plot(id,points,o){
+  const cv=$(id),w=cv.clientWidth,h=cv.clientHeight,dpr=devicePixelRatio||1;if(!w||!h)return;
+  if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
+  const c=cv.getContext('2d');c.setTransform(dpr,0,0,dpr,0,0);c.clearRect(0,0,w,h);
+  c.font='12px system-ui,-apple-system,"Segoe UI",sans-serif';c.textBaseline='middle';
+  if(points.length<2){c.fillStyle=C.ink2;c.textAlign='center';c.fillText('Tritt los, dann erscheint hier deine Fahrt.',w/2,h/2);return}
+  const L=38,R=10,T=10,B=20,X=x=>L+(x-o.x0)/(o.x1-o.x0)*(w-L-R),Y=y=>h-B-(y-o.y0)/(o.y1-o.y0)*(h-T-B);
+  c.lineWidth=1;const ys=niceStep(o.y1-o.y0,Math.max(2,Math.floor((h-T-B)/32)));c.textAlign='right';
+  for(let y=Math.ceil(o.y0/ys)*ys;y<=o.y1+1e-9;y+=ys){const p=Math.round(Y(y))+.5;c.strokeStyle=C.grid;c.beginPath();c.moveTo(L,p);c.lineTo(w-R,p);c.stroke();c.fillStyle=C.ink2;c.fillText(num(y),L-6,p)}
+  const xs=o.xStep||niceStep(o.x1-o.x0,Math.max(2,Math.floor((w-L-R)/70)));c.textAlign='center';c.fillStyle=C.ink2;
+  for(let x=Math.ceil(o.x0/xs)*xs;x<=o.x1+1e-9;x+=xs)if(X(x)>L+14&&X(x)<w-R-14)c.fillText(o.xText(x,xs),X(x),h-8);
+  // One point per pixel column: the mean, so that long rides stay readable.
+  const line=[];let col=null,sx=0,sy=0,n=0;
+  for(const[x,y]of points){const p=Math.floor(X(x));if(p!==col&&n){line.push([sx/n,sy/n]);sx=sy=n=0}col=p;sx+=X(x);sy+=Y(y);n++}
+  line.push([sx/n,sy/n]);
+  if(o.ref){const p=Y(o.ref);c.setLineDash([6,4]);c.lineWidth=1.5;c.strokeStyle=C.ink2;c.beginPath();c.moveTo(L,p);c.lineTo(w-R,p);c.stroke();c.setLineDash([])}
+  c.beginPath();line.forEach((p,i)=>i?c.lineTo(...p):c.moveTo(...p));c.strokeStyle=o.color;c.lineWidth=2;c.lineJoin=c.lineCap='round';c.stroke();
+  c.lineTo(line[line.length-1][0],h-B);c.lineTo(line[0][0],h-B);c.closePath();c.globalAlpha=.1;c.fillStyle=o.color;c.fill();c.globalAlpha=1;
+  c.strokeStyle=C.axis;c.lineWidth=1;c.beginPath();c.moveTo(L,h-B+.5);c.lineTo(w-R,h-B+.5);c.stroke();
+  const dot=(x,y)=>{c.beginPath();c.arc(x,y,6,0,7);c.fillStyle=C.surface;c.fill();c.beginPath();c.arc(x,y,4,0,7);c.fillStyle=o.color;c.fill()};
+  dot(...line[line.length-1]);
+  if(hover[id]!=null){
+    const want=o.x0+(hover[id]-L)/(w-L-R)*(o.x1-o.x0);let lo=0,hi=points.length-1;
+    while(lo<hi){const m=(lo+hi)>>1;points[m][0]<want?lo=m+1:hi=m}
+    const q=points[lo],px=X(q[0]);c.strokeStyle=C.ink2;c.beginPath();c.moveTo(px,T);c.lineTo(px,h-B);c.stroke();dot(px,Y(q[1]));
+    const t=o.tip(lo),tw=c.measureText(t).width+16,tx=Math.min(Math.max(px-tw/2,L),w-R-tw);
+    c.fillStyle=C.grid;c.beginPath();c.roundRect(tx,0,tw,24,6);c.fill();c.fillStyle=C.ink;c.textAlign='left';c.fillText(t,tx+8,12)}
+}
+function draw(){
+  const n=data.length,from=minutes?Math.max(0,n-minutes*60):0,part=data.slice(from);
+  // Mean over 3 s, as bike computers show it.
+  const watts=part.map((_,i)=>{const s=data.slice(Math.max(0,from+i-2),from+i+1);return[from+i,s.reduce((a,b)=>a+b.w,0)/s.length]});
+  const top=Math.max(ftp*1.15,...watts.map(p=>p[1]*1.08)),span=minutes?minutes*60:Math.max(n-1,60);
+  const steps=[60,120,300,600,900,1800,3600],xStep=steps.find(s=>span/s<=6)||3600;
+  plot('powerPlot',watts,{x0:from,x1:from+span,y0:0,y1:top,ref:ftp,color:C.power,xStep,xText:x=>clock(x),tip:i=>`${num(watts[i][1])} W bei ${clock(watts[i][0])}`});
+  const road=data.map(d=>[d.km,d.m]);let lo=Infinity,hi=-Infinity;for(const p of road){lo=Math.min(lo,p[1]);hi=Math.max(hi,p[1])}
+  const pad=Math.max(5,(20-(hi-lo))/2);                          // keeps flat roads looking flat
+  plot('roadPlot',road,{x0:0,x1:Math.max(n?data[n-1].km:0,.5),y0:lo-pad,y1:hi+pad,color:C.road,
+    xText:(x,s)=>num(x,s<1?1:0)+' km',tip:i=>`km ${num(road[i][0],2)}: ${num(road[i][1])} m, ${num(data[i].g,1)} %`});
+}
+async function history(id,total){
+  while(data.length<total){
+    const r=await fetch(`/api/history?from=${data.length}`,{signal:AbortSignal.timeout(8000)}),v=new DataView(await r.arrayBuffer());
+    if(ride!==id||!v.byteLength)return;
+    for(let i=0;i+12<=v.byteLength;i+=12)data.push({km:v.getUint32(i,true)/1e4,m:v.getInt16(i+4,true)/10,w:v.getInt16(i+6,true),g:v.getInt16(i+8,true)/100})}}
+function show(s){
+  ftp=s.ftp;for(const k of['kickr','controls','app','buttons'])$(k).classList.toggle('on',s[k]);
+  $('gear').textContent=s.gear;$('ratio').textContent=`von ${s.gears} · ${num(s.ratio,2)}`;
+  if($('gearBar').childElementCount!==s.gears)$('gearBar').replaceChildren(...Array.from({length:s.gears},()=>document.createElement('i')));
+  [...$('gearBar').children].forEach((e,i)=>e.classList.toggle('on',i<s.gear));
+  $('power').textContent=s.power;$('cadence').textContent=s.cadence;$('grade').textContent=num(s.grade,1);$('speed').textContent=num(s.speed,1);
+  $('time').textContent=clock(s.seconds);$('distance').textContent=num(s.distance/1000,s.distance<1e5?2:1);$('average').textContent=num(s.average);
+  $('roadInfo').textContent=`Gefahrenes Höhenprofil in m · ca. ${num(s.climb)} Höhenmeter`;$('powerInfo').textContent=`Leistung in W · - - FTP ${s.ftp}`;
+  $('battery').textContent=s.battery>=0?`Akku links ${s.battery} %`:'';
+}
+let misses=0;
+async function tick(){
+  try{const s=await(await fetch('/api/live',{signal:AbortSignal.timeout(3000)})).json();
+    if(s.ride!==ride||s.samples<data.length){ride=s.ride;data=[];draw()}
+    show(s);misses=0;$('problem').textContent=s.battery>=0&&s.battery<=10?'Akku fast leer':'';
+    if(s.samples>data.length){await history(s.ride,s.samples);draw()}
+  }catch{if(++misses>1)$('problem').textContent='Keine Verbindung zum ESP32'}
+  setTimeout(tick,document.hidden?3000:400)}
+for(const b of document.querySelectorAll('[data-min]')){const set=()=>document.querySelectorAll('[data-min]').forEach(o=>o.setAttribute('aria-pressed',+o.dataset.min===minutes));
+  b.onclick=()=>{minutes=+b.dataset.min;set();draw()};set()}
+for(const id in hover){const cv=$(id);cv.onpointermove=cv.onpointerdown=e=>{hover[id]=e.offsetX;draw()};cv.onpointerleave=()=>{hover[id]=null;draw()}}
+$('reset').onclick=async()=>{if(confirm('Aufzeichnung löschen und neue Fahrt beginnen?'))try{await fetch('/api/ride/reset',{method:'POST',headers:{'X-RogueBike':'1'}})}catch{}};
+addEventListener('resize',draw);draw();tick();
+</script></body></html>

@@ -1,0 +1,72 @@
+#include "settings.h"
+
+#include <Arduino.h>
+#include <Preferences.h>
+
+namespace settings {
+namespace {
+
+Settings current;
+SemaphoreHandle_t lock = nullptr;
+
+std::string check(const Settings& s) {
+  if (s.gearCount < 2 || s.gearCount > kMaxGears) return "Bitte 2 bis 30 Gänge angeben.";
+  for (int i = 0; i < s.gearCount; ++i) {
+    if (s.gears[i] < kMinRatio || s.gears[i] > kMaxRatio) return "Übersetzungen müssen zwischen 0,75 und 5,49 liegen.";
+    if (i && s.gears[i] <= s.gears[i - 1]) return "Die Gänge müssen von leicht nach schwer aufsteigen.";
+  }
+  if (s.startGear < 1 || s.startGear > s.gearCount) return "Den Startgang gibt es nicht.";
+  if (s.hillPercent < 0 || s.hillPercent > 100) return "Die Steigung muss zwischen 0 und 100 % liegen.";
+  if (s.ftpWatts < 50 || s.ftpWatts > 600) return "FTP muss zwischen 50 und 600 W liegen.";
+  if (s.riderKg < 30 || s.riderKg > 200) return "Das Gewicht muss zwischen 30 und 200 kg liegen.";
+  return "";
+}
+
+}  // namespace
+
+void begin() {
+  lock = xSemaphoreCreateMutex();
+  Preferences prefs;
+  prefs.begin("rider", false);
+  Settings stored;
+  const size_t bytes = prefs.getBytesLength("gears");
+  if (bytes >= 2 * sizeof(uint32_t) && bytes <= sizeof(stored.gears)) {
+    prefs.getBytes("gears", stored.gears, sizeof(stored.gears));
+    stored.gearCount = bytes / sizeof(uint32_t);
+  }
+  stored.startGear = prefs.getInt("start", stored.startGear);
+  stored.hillPercent = prefs.getInt("hill", stored.hillPercent);
+  stored.ftpWatts = prefs.getInt("ftp", stored.ftpWatts);
+  stored.riderKg = prefs.getInt("kg", stored.riderKg);
+  stored.arrowsNavigate = prefs.getBool("arrowsNav", stored.arrowsNavigate);
+  prefs.end();
+  if (check(stored).empty()) current = stored;
+}
+
+Settings get() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const Settings copy = current;
+  xSemaphoreGive(lock);
+  return copy;
+}
+
+std::string set(const Settings& wanted) {
+  const std::string problem = check(wanted);
+  if (!problem.empty()) return problem;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  current = wanted;
+  xSemaphoreGive(lock);
+
+  Preferences prefs;
+  prefs.begin("rider", false);
+  prefs.putBytes("gears", wanted.gears, wanted.gearCount * sizeof(uint32_t));
+  prefs.putInt("start", wanted.startGear);
+  prefs.putInt("hill", wanted.hillPercent);
+  prefs.putInt("ftp", wanted.ftpWatts);
+  prefs.putInt("kg", wanted.riderKg);
+  prefs.putBool("arrowsNav", wanted.arrowsNavigate);
+  prefs.end();
+  return "";
+}
+
+}  // namespace settings

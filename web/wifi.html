@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>RogueBike WLAN</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0 auto;max-width:520px;padding:20px 16px;background:#0b0b0b;color:#efefef;font:17px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+h1{font-size:24px;margin:0 0 4px}p{color:#9c9c9c;margin:0 0 16px}
+label{display:block;margin:16px 0 6px}
+input,button{width:100%;font:inherit;padding:12px;border-radius:10px;border:1px solid #474747;background:#191919;color:inherit}
+button{cursor:pointer}button.main{background:#257de0;border-color:#257de0;color:#fff;font-weight:600;margin-top:20px}
+button:disabled{opacity:.5}
+#list{display:grid;gap:6px;margin:12px 0}
+#list button{display:flex;justify-content:space-between;gap:12px;text-align:left}#list button[aria-pressed=true]{border-color:#338ced;background:#14263a}
+#list span:first-child{overflow-wrap:anywhere}#list span:last-child{color:#9c9c9c;white-space:nowrap}
+#message{margin-top:16px;color:#efefef}a{color:#6aabf1}
+</style></head><body>
+<h1>WLAN einrichten</h1><p id="state">Lade …</p>
+<div id="list"></div><button id="scan" type="button">Neu suchen</button>
+<form id="form">
+<label for="ssid">WLAN-Name</label><input id="ssid" name="ssid" maxlength="32" required autocapitalize="off" autocorrect="off" spellcheck="false">
+<label for="password">Passwort</label><input id="password" name="password" type="password" maxlength="63" autocomplete="off">
+<label><input id="show" type="checkbox" style="width:auto;margin-right:8px">Passwort anzeigen</label>
+<button class="main" id="save">Verbinden</button></form>
+<div id="message" role="status"></div>
+<p style="margin-top:24px"><a href="/">Zur Anzeige</a> · <a href="/settings">Einstellungen</a></p>
+<script>
+const $=id=>document.getElementById(id),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const get=async url=>(await fetch(url,{signal:AbortSignal.timeout(5000)})).json();
+const strength=rssi=>rssi>-60?'sehr gut':rssi>-70?'gut':rssi>-80?'mittel':'schwach';
+async function state(){const s=await get('/api/wifi');
+  $('state').textContent=s.connected?`Verbunden mit „${s.ssid}“ (${s.ip}, Empfang ${strength(s.rssi)})`:'Mit keinem WLAN verbunden.';return s}
+async function scan(){
+  $('scan').disabled=true;$('scan').textContent='Suche …';
+  try{await get('/api/wifi/scan?start=1')}catch{}
+  for(let i=0;i<12;i++){await sleep(1000);let r;try{r=await get('/api/wifi/scan')}catch{continue}
+    if(r.scanning)continue;
+    r.networks.sort((a,b)=>b.rssi-a.rssi);
+    $('list').replaceChildren(...r.networks.map(n=>{const b=document.createElement('button'),name=document.createElement('span'),info=document.createElement('span');
+      b.type='button';name.textContent=n.ssid;info.textContent=strength(n.rssi)+(n.open?', offen':'');b.append(name,info);
+      b.onclick=()=>{for(const o of $('list').children)o.setAttribute('aria-pressed',o===b);$('ssid').value=n.ssid;$('password').focus()};return b}));
+    if(!r.networks.length)$('list').textContent='Kein WLAN gefunden. Der ESP32 kann nur 2,4 GHz.';
+    break}
+  $('scan').disabled=false;$('scan').textContent='Neu suchen'}
+$('scan').onclick=scan;
+$('show').onchange=e=>$('password').type=e.target.checked?'text':'password';
+$('form').onsubmit=async e=>{e.preventDefault();$('save').disabled=true;const say=t=>$('message').textContent=t;
+  try{
+    const r=await fetch('/api/wifi',{method:'POST',headers:{'X-RogueBike':'1'},body:new URLSearchParams(new FormData($('form')))});
+    if(!r.ok){say(await r.text());return}
+    say('Verbinde … das dauert bis zu 30 Sekunden.');
+    for(let i=0;i<20;i++){await sleep(2000);let s;try{s=await state()}catch{continue}
+      if(s.state==='joined'){say(`Geschafft! Wechsle jetzt zurück ins WLAN „${s.ssid}“ und öffne http://${s.ip} oder http://roguebike.local`);$('password').value='';return}
+      if(s.state==='failed'){say('Das hat nicht geklappt. Stimmt das Passwort? Das bisherige WLAN bleibt gespeichert.');return}}
+    say('Keine Antwort mehr. Hat dein Gerät das WLAN gewechselt? Dann probier http://roguebike.local');
+  }catch{say('Der ESP32 antwortet nicht.')}finally{$('save').disabled=false}};
+state().catch(()=>$('state').textContent='Der ESP32 antwortet nicht.');scan();
+</script></body></html>
