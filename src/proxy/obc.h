@@ -24,11 +24,6 @@ void begin();
 // called from a single task and never blocks.
 void update(bool up, bool down, bool select, bool back, bool menu, bool camera, bool steerLeft, bool steerRight);
 
-// Tells apps which gear (1-based) we are in, for display only.
-void setGear(int gear);
-
-void setBattery(int percent);  // -1 = unknown
-
 int connectedApps();
 
 }  // namespace obc

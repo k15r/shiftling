@@ -13,7 +13,6 @@ namespace {
 
 constexpr uint16_t kPort = 8089;
 constexpr int kMaxApps = 2;
-constexpr uint32_t kStatusIntervalMs = 30000;
 constexpr uint8_t kActions[] = {kUp, kDown, kSelect, kBack, kMenu, kCamera, kSteerLeft, kSteerRight};
 constexpr int kActionCount = sizeof(kActions);
 
@@ -27,16 +26,9 @@ WiFiServer server(kPort, kMaxApps);
 WiFiClient apps[kMaxApps];
 bool inUse[kMaxApps] = {};
 volatile int appCount = 0;
-volatile int currentGear = 0;
-volatile int batteryPercent = -1;
-int gearSent[kMaxApps] = {};
-uint32_t connectedAtMs[kMaxApps] = {};
 
-void sendStatus(WiFiClient& app) {
-  const int battery = batteryPercent;
-  const uint8_t status[] = {0x02, static_cast<uint8_t>(battery < 0 ? 0xFF : battery), 0x01};
-  app.write(status, sizeof(status));
-}
+// Only button presses are sent: MyWhoosh 5.7.0 ignored Gear Set, and the
+// optional status message is left out while we find out what it reacts to.
 
 // Logs what the app tells us, including which actions it says it supports.
 void logIncoming(WiFiClient& app) {
@@ -69,7 +61,6 @@ void serverTask(void*) {
   MDNS.addServiceTxt("openbikecontrol", "tcp", "model", "RogueBike");
   remote::logf("[%lu] BUTTONS OpenBikeControl ready on port %u\n", millis(), kPort);
 
-  uint32_t lastStatusMs = millis();
   for (;;) {
     int count = 0;
     for (int i = 0; i < kMaxApps; ++i) {
@@ -84,24 +75,13 @@ void serverTask(void*) {
           apps[i] = incoming;
           apps[i].setNoDelay(true);
           inUse[i] = true;
-          gearSent[i] = 0;
-          connectedAtMs[i] = millis();
           remote::logf("[%lu] BUTTONS app connected from %s\n", millis(),
                        apps[i].remoteIP().toString().c_str());
-          sendStatus(apps[i]);
         }
       }
       if (inUse[i]) {
         ++count;
         if (apps[i].available()) logIncoming(apps[i]);
-        // Gear Set (0x03) carries the gear number + 1. Give a new app a moment
-        // to introduce itself first.
-        const int gear = currentGear;
-        if (gear > 0 && gear != gearSent[i] && millis() - connectedAtMs[i] > 1500) {
-          const uint8_t message[] = {0x01, 0x03, static_cast<uint8_t>(gear + 1)};
-          apps[i].write(message, sizeof(message));
-          gearSent[i] = gear;
-        }
       }
     }
     appCount = count;
@@ -110,13 +90,16 @@ void serverTask(void*) {
     // Waits briefly for a button, which also paces this loop.
     if (xQueueReceive(outgoing, &message, pdMS_TO_TICKS(10)) == pdTRUE) {
       for (int i = 0; i < kMaxApps; ++i) {
-        if (inUse[i]) apps[i].write(message.data, message.len);
-      }
-    }
-    if (millis() - lastStatusMs >= kStatusIntervalMs) {
-      lastStatusMs = millis();
-      for (int i = 0; i < kMaxApps; ++i) {
-        if (inUse[i]) sendStatus(apps[i]);
+        if (!inUse[i]) continue;
+        const size_t written = apps[i].write(message.data, message.len);
+        std::string raw;
+        char buf[4];
+        for (int k = 0; k < message.len; ++k) {
+          snprintf(buf, sizeof(buf), "%02x ", message.data[k]);
+          raw += buf;
+        }
+        remote::logf("[%lu] BUTTONS sent %s(%u of %u bytes)\n", millis(), raw.c_str(),
+                     static_cast<unsigned>(written), static_cast<unsigned>(message.len));
       }
     }
   }
@@ -143,10 +126,6 @@ void update(bool up, bool down, bool select, bool back, bool menu, bool camera, 
   }
   if (message.len > 1 && appCount > 0) xQueueSend(outgoing, &message, 0);
 }
-
-void setGear(int gear) { currentGear = gear; }
-
-void setBattery(int percent) { batteryPercent = percent; }
 
 int connectedApps() { return appCount; }
 

@@ -116,7 +116,6 @@ void setRideBattery(int percent, const char* source) {
   if (percent == rideBattery) return;
   remote::logf("[%lu] BATTERY %d%% (was %d%%, from %s)\n", millis(), percent, int(rideBattery), source);
   rideBattery = percent;
-  obc::setBattery(percent);
 }
 
 // ---------------------------------------------------------------- app side
@@ -404,7 +403,6 @@ void updateTrainer() {
   uint8_t command[zwift_trainer::kMaxCommand];
   const int gear = wantedGear;
   const int grade = wantedGrade;
-  obc::setGear(gear + 1);
   // First the road, then the gear, as in the verified shifting test.
   if (grade != sentGrade && (sentGrade == INT32_MAX || millis() - lastGradeMs >= kMinSendIntervalMs)) {
     lastGradeMs = millis();
