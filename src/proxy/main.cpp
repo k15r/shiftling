@@ -1,0 +1,474 @@
+// Virtual shifting proxy for training apps such as MyWhoosh.
+//
+//   Zwift Ride --BLE--> ESP32 <--BLE--> KICKR CORE 2
+//                         ^
+//                         BLE, as FTMS trainer "RogueBike"
+//                         v
+//                     training app
+//
+// Power, cadence and speed pass from the KICKR to the app unchanged. The app's
+// road grade and the rider's gear go to the KICKR, which applies them itself
+// using its native Zwift virtual shifting. ERG (target power) is not supported.
+#include <Arduino.h>
+#include <NimBLEDevice.h>
+
+#include <string>
+
+#include "../common/remote.h"
+#include "zwift_ride.h"
+#include "zwift_trainer.h"
+
+namespace {
+
+constexpr char kDeviceName[] = "RogueBike";
+
+// Grade limits in 0.01 %, whatever the app asks for.
+constexpr int kMinGrade = -1000;
+constexpr int kMaxGrade = 1500;
+constexpr uint32_t kMinSendIntervalMs = 200;
+
+// Gear ratios x10000: 24 gears over Zwift's 0.75 to 5.49 range.
+constexpr uint32_t kGears[] = {7500,  8700,  9900,  11100, 12300, 13800, 15300, 16800,
+                               18600, 20400, 22200, 24000, 26100, 28200, 30300, 32400,
+                               34900, 37400, 39900, 42400, 45400, 48400, 51400, 54900};
+constexpr int kGearCount = sizeof(kGears) / sizeof(kGears[0]);
+constexpr int kStartGear = 11;
+
+// Shift and power-up buttons: right side harder, left side easier.
+constexpr uint32_t kHarderMask = 0x1000 | 0x2000 | 0x4000;
+constexpr uint32_t kEasierMask = 0x0100 | 0x0200 | 0x0400;
+
+const NimBLEUUID kFtms(static_cast<uint16_t>(0x1826));
+const NimBLEUUID kFtmsFeature(static_cast<uint16_t>(0x2ACC));
+const NimBLEUUID kIndoorBikeData(static_cast<uint16_t>(0x2AD2));
+const NimBLEUUID kFtmsControl(static_cast<uint16_t>(0x2AD9));
+const NimBLEUUID kFtmsStatus(static_cast<uint16_t>(0x2ADA));
+const NimBLEUUID kCyclingPower(static_cast<uint16_t>(0x1818));
+const NimBLEUUID kPowerMeasurement(static_cast<uint16_t>(0x2A63));
+const NimBLEUUID kPowerFeature(static_cast<uint16_t>(0x2A65));
+const NimBLEUUID kSensorLocation(static_cast<uint16_t>(0x2A5D));
+const NimBLEUUID kDeviceInfo(static_cast<uint16_t>(0x180A));
+const NimBLEUUID kZwiftNew(static_cast<uint16_t>(0xFC82));
+const NimBLEUUID kZwiftOld("00000001-19ca-4651-86e5-fa29dcdd09d1");
+const NimBLEUUID kZwiftNotify("00000002-19ca-4651-86e5-fa29dcdd09d1");
+const NimBLEUUID kZwiftControl("00000003-19ca-4651-86e5-fa29dcdd09d1");
+const NimBLEUUID kZwiftReply("00000004-19ca-4651-86e5-fa29dcdd09d1");
+
+struct Peer {
+  explicit Peer(const char* t) : tag(t) {}
+  const char* tag;
+  NimBLEClient* client = nullptr;
+  NimBLEAddress address;
+  NimBLERemoteCharacteristic* zwiftControl = nullptr;
+  volatile bool found = false;
+  volatile bool connected = false;
+  volatile bool ready = false;
+  volatile uint32_t notifications = 0;
+  volatile uint32_t drops = 0;
+};
+
+Peer trainer{"KICKR"};
+Peer ride{"RIDE"};
+
+// Towards the training app.
+NimBLECharacteristic* appBikeData = nullptr;
+NimBLECharacteristic* appPower = nullptr;
+NimBLECharacteristic* appControl = nullptr;
+NimBLECharacteristic* appStatus = nullptr;
+volatile bool appConnected = false;
+volatile uint32_t appDrops = 0;
+volatile uint32_t appGradeCommands = 0;
+
+struct ControlReply {
+  uint8_t op;
+  uint8_t result;
+  uint8_t status[7];
+  uint8_t statusLen;
+};
+QueueHandle_t controlReplies = nullptr;
+
+// Wanted trainer state, set in Bluetooth callbacks and sent from loop().
+volatile int wantedGrade = 0;
+volatile int wantedGear = kStartGear;
+
+volatile int lastPowerW = 0;
+volatile float lastCadenceRpm = 0;
+volatile uint32_t lastPressed = 0;
+volatile uint32_t lastPressMs = 0;
+
+std::string hex(const uint8_t* data, size_t len) {
+  std::string out;
+  char buf[4];
+  for (size_t i = 0; i < len; ++i) {
+    snprintf(buf, sizeof(buf), "%02x ", data[i]);
+    out += buf;
+  }
+  return out;
+}
+
+uint16_t u16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+
+// ---------------------------------------------------------------- app side
+
+class AppServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer*, NimBLEConnInfo& info) override {
+    appConnected = true;
+    remote::logf("[%lu] APP connected interval=%.1fms\n", millis(), info.getConnInterval() * 1.25);
+  }
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
+    appConnected = false;
+    appDrops = appDrops + 1;
+    wantedGrade = 0;  // back to a flat road
+    remote::logf("[%lu] APP disconnected reason=%d, road set to flat\n", millis(), reason);
+  }
+} appServerCallbacks;
+
+class AppControlCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo&) override {
+    const NimBLEAttValue value = chr->getValue();
+    if (value.size() == 0) return;
+    const uint8_t* d = value.data();
+    ControlReply reply = {d[0], 0x01, {}, 0};  // 0x01 = success
+    switch (d[0]) {
+      case 0x00:  // request control
+        break;
+      case 0x01:  // reset
+        wantedGrade = 0;
+        reply.status[0] = 0x01;
+        reply.statusLen = 1;
+        break;
+      case 0x07:  // start or resume
+        reply.status[0] = 0x04;
+        reply.statusLen = 1;
+        break;
+      case 0x08:  // stop or pause
+        wantedGrade = 0;
+        reply.status[0] = 0x02;
+        reply.status[1] = value.size() > 1 ? d[1] : 0x01;
+        reply.statusLen = 2;
+        break;
+      case 0x11: {  // simulation: wind s16, grade s16 (0.01 %), crr u8, cw u8
+        if (value.size() < 7) {
+          reply.result = 0x03;  // invalid parameter
+          break;
+        }
+        const int grade = static_cast<int16_t>(u16(d + 3));
+        wantedGrade = constrain(grade, kMinGrade, kMaxGrade);
+        appGradeCommands = appGradeCommands + 1;
+        reply.status[0] = 0x12;
+        memcpy(reply.status + 1, d + 1, 6);
+        reply.statusLen = 7;
+        break;
+      }
+      default:
+        reply.result = 0x02;  // not supported
+        break;
+    }
+    if (d[0] != 0x11 || appGradeCommands <= 5) {
+      remote::logf("[%lu] APP command %s-> result %d\n", millis(), hex(d, value.size()).c_str(), reply.result);
+    }
+    xQueueSend(controlReplies, &reply, 0);
+  }
+} appControlCallbacks;
+
+class AppSubscribeCallbacks : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic* chr, NimBLEConnInfo&, uint16_t value) override {
+    remote::logf("[%lu] APP subscription %s = %d\n", millis(), chr->getUUID().toString().c_str(), value);
+  }
+} appSubscribeCallbacks;
+
+void startAppServer() {
+  NimBLEServer* server = NimBLEDevice::createServer();
+  server->setCallbacks(&appServerCallbacks, false);
+  server->advertiseOnDisconnect(false);  // loop() decides when to advertise
+
+  NimBLEService* ftms = server->createService(kFtms);
+  // Same measurements as the KICKR reports (speed, cadence, power). The only
+  // target offered is indoor bike simulation (bit 13).
+  const uint8_t feature[] = {0x03, 0x40, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00};
+  ftms->createCharacteristic(kFtmsFeature, NIMBLE_PROPERTY::READ)->setValue(feature, sizeof(feature));
+  appBikeData = ftms->createCharacteristic(kIndoorBikeData, NIMBLE_PROPERTY::NOTIFY);
+  appBikeData->setCallbacks(&appSubscribeCallbacks);
+  appStatus = ftms->createCharacteristic(kFtmsStatus, NIMBLE_PROPERTY::NOTIFY);
+  appControl = ftms->createCharacteristic(kFtmsControl, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::INDICATE);
+  appControl->setCallbacks(&appControlCallbacks);
+
+  NimBLEService* power = server->createService(kCyclingPower);
+  appPower = power->createCharacteristic(kPowerMeasurement, NIMBLE_PROPERTY::NOTIFY);
+  appPower->setCallbacks(&appSubscribeCallbacks);
+  const uint8_t powerFeature[] = {0x0C, 0x00, 0x00, 0x00};  // wheel and crank revolutions
+  power->createCharacteristic(kPowerFeature, NIMBLE_PROPERTY::READ)->setValue(powerFeature, sizeof(powerFeature));
+  const uint8_t location[] = {0x00};
+  power->createCharacteristic(kSensorLocation, NIMBLE_PROPERTY::READ)->setValue(location, sizeof(location));
+
+  NimBLEService* info = server->createService(kDeviceInfo);
+  info->createCharacteristic(NimBLEUUID(static_cast<uint16_t>(0x2A29)), NIMBLE_PROPERTY::READ)
+      ->setValue(std::string("DIY"));
+  info->createCharacteristic(NimBLEUUID(static_cast<uint16_t>(0x2A24)), NIMBLE_PROPERTY::READ)
+      ->setValue(std::string(kDeviceName));
+
+  server->start();
+
+  NimBLEAdvertisementData data;
+  data.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  data.addServiceUUID(kFtms);
+  data.addServiceUUID(kCyclingPower);
+  const uint8_t machine[] = {0x01, 0x20, 0x00};  // active, indoor bike
+  data.setServiceData(kFtms, machine, sizeof(machine));
+  data.setName(kDeviceName);
+  NimBLEDevice::getAdvertising()->setAdvertisementData(data);
+}
+
+// Answers after the write itself has been acknowledged.
+void sendControlReplies() {
+  ControlReply reply;
+  while (xQueueReceive(controlReplies, &reply, 0) == pdTRUE) {
+    if (!appConnected) continue;
+    const uint8_t response[] = {0x80, reply.op, reply.result};
+    appControl->setValue(response, sizeof(response));
+    appControl->indicate();
+    if (reply.statusLen) {
+      appStatus->setValue(reply.status, reply.statusLen);
+      appStatus->notify();
+    }
+  }
+}
+
+// --------------------------------------------------------------- bike side
+
+class ClientCallbacks : public NimBLEClientCallbacks {
+  void onDisconnect(NimBLEClient* client, int reason) override {
+    Peer& peer = client == trainer.client ? trainer : ride;
+    if (peer.connected) peer.drops = peer.drops + 1;
+    peer.connected = false;
+    peer.ready = false;
+    peer.found = false;
+    if (&peer == &ride) lastPressed = 0;
+    remote::logf("[%lu] %s disconnected reason=%d\n", millis(), peer.tag, reason);
+  }
+} clientCallbacks;
+
+class ScanCallbacks : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice* dev) override {
+    const std::string mfg = dev->getManufacturerData();
+    const bool isRideLeft =
+        mfg.size() >= 3 &&
+        u16(reinterpret_cast<const uint8_t*>(mfg.data())) == zwift_ride::kManufacturerId &&
+        static_cast<uint8_t>(mfg[2]) == zwift_ride::kDeviceIdLeft;
+    const bool isKickr = dev->getName().find("KICKR") != std::string::npos;
+    Peer* peer = isKickr ? &trainer : isRideLeft ? &ride : nullptr;
+    if (peer && !peer->connected && !peer->found) {
+      peer->address = dev->getAddress();
+      peer->found = true;
+    }
+  }
+} scanCallbacks;
+
+void onRideMessage(const uint8_t* d, size_t len) {
+  zwift_ride::Keypad keypad;
+  if (!zwift_ride::parseKeypad(d, len, keypad)) return;
+  const uint32_t newlyPressed = keypad.pressed & ~lastPressed;
+  lastPressed = keypad.pressed;
+  if (!newlyPressed) return;
+  lastPressMs = millis();
+  const int gear = wantedGear;
+  if (newlyPressed & kHarderMask) wantedGear = min(gear + 1, kGearCount - 1);
+  if (newlyPressed & kEasierMask) wantedGear = max(gear - 1, 0);
+}
+
+void onNotify(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool) {
+  Peer& peer = chr->getClient() == trainer.client ? trainer : ride;
+  peer.notifications = peer.notifications + 1;
+  const NimBLEUUID& uuid = chr->getUUID();
+  if (&peer == &ride) {
+    if (uuid == kZwiftNotify) onRideMessage(data, len);
+  } else if (uuid == kPowerMeasurement) {
+    if (len >= 4) lastPowerW = static_cast<int16_t>(u16(data + 2));
+    if (appConnected) appPower->notify(data, len);
+  } else if (uuid == kIndoorBikeData) {
+    // Flag bit 0 clear = speed present; bit 1 = average speed; bit 2 = cadence.
+    const uint16_t flags = len >= 2 ? u16(data) : 0;
+    const size_t pos = 2 + (flags & 1 ? 0 : 2) + (flags & 2 ? 2 : 0);
+    if ((flags & 4) && pos + 2 <= len) lastCadenceRpm = u16(data + pos) * 0.5f;
+    if (appConnected) appBikeData->notify(data, len);
+  }
+}
+
+bool subscribe(Peer& peer, const NimBLEUUID& service, const NimBLEUUID& characteristic) {
+  auto* svc = peer.client->getService(service);
+  auto* chr = svc ? svc->getCharacteristic(characteristic) : nullptr;
+  const bool ok = chr && chr->subscribe(chr->canNotify(), onNotify);
+  if (!ok) {
+    remote::logf("[%lu] %s cannot subscribe to %s\n", millis(), peer.tag, characteristic.toString().c_str());
+  }
+  return ok;
+}
+
+bool sendZwift(Peer& peer, const uint8_t* data, size_t len) {
+  auto* chr = peer.connected ? peer.zwiftControl : nullptr;
+  const bool ok = chr && chr->writeValue(data, len, chr->canWrite());
+  if (!ok) remote::logf("[%lu] %s send FAILED: %s\n", millis(), peer.tag, hex(data, len).c_str());
+  return ok;
+}
+
+bool setUpPeer(Peer& peer) {
+  peer.zwiftControl = nullptr;
+  const NimBLEUUID& service = peer.client->getService(kZwiftNew) ? kZwiftNew : kZwiftOld;
+  auto* zwift = peer.client->getService(service);
+  if (!zwift) {
+    remote::logf("[%lu] %s has no Zwift service\n", millis(), peer.tag);
+    return false;
+  }
+  peer.zwiftControl = zwift->getCharacteristic(kZwiftControl);
+  bool ok = peer.zwiftControl != nullptr;
+  ok = ok && subscribe(peer, service, kZwiftNotify) && subscribe(peer, service, kZwiftReply);
+  if (ok && &peer == &trainer) {
+    ok = subscribe(peer, kCyclingPower, kPowerMeasurement) && subscribe(peer, kFtms, kIndoorBikeData);
+  }
+  if (!ok || !sendZwift(peer, reinterpret_cast<const uint8_t*>("RideOn"), 6)) return false;
+  delay(300);  // let the greeting settle before the first command
+  return peer.connected;
+}
+
+void connectPeer(Peer& peer) {
+  if (!peer.client) {
+    peer.client = NimBLEDevice::createClient();
+    peer.client->setClientCallbacks(&clientCallbacks, false);
+    peer.client->setConnectTimeout(5000);
+  }
+  remote::logf("[%lu] %s connecting\n", millis(), peer.tag);
+  if (!peer.client->connect(peer.address)) {
+    remote::logf("[%lu] %s connect FAILED err=%d\n", millis(), peer.tag, peer.client->getLastError());
+    peer.found = false;
+    return;
+  }
+  peer.connected = true;
+  if (setUpPeer(peer)) {
+    peer.ready = true;
+    remote::logf("[%lu] %s ready\n", millis(), peer.tag);
+  } else {
+    remote::logf("[%lu] %s setup failed, reconnecting\n", millis(), peer.tag);
+    peer.client->disconnect();
+    delay(500);
+  }
+}
+
+// Sends grade and gear when they change, and both after every (re)connection.
+void updateTrainer() {
+  static int sentGrade = INT32_MAX;
+  static int sentGear = -1;
+  static uint32_t lastGradeMs = 0;
+  if (!trainer.ready) {
+    sentGrade = INT32_MAX;
+    sentGear = -1;
+    return;
+  }
+  uint8_t command[zwift_trainer::kMaxCommand];
+  const int gear = wantedGear;
+  const int grade = wantedGrade;
+  // First the road, then the gear, as in the verified shifting test.
+  if (grade != sentGrade && (sentGrade == INT32_MAX || millis() - lastGradeMs >= kMinSendIntervalMs)) {
+    lastGradeMs = millis();
+    if (sendZwift(trainer, command, zwift_trainer::encodeSimulation(command, grade))) sentGrade = grade;
+  }
+  if (gear != sentGear && sentGrade != INT32_MAX) {
+    if (sendZwift(trainer, command, zwift_trainer::encodeGear(command, kGears[gear]))) {
+      sentGear = gear;
+      remote::logf("[%lu] GEAR %d ratio=%.2f grade=%.2f%%\n", millis(), gear + 1, kGears[gear] / 10000.0,
+                   grade / 100.0);
+    }
+  }
+}
+
+// ------------------------------------------------------------------ status
+
+std::string statusText() {
+  char buf[360];
+  const int power = lastPowerW;
+  const float cadence = lastCadenceRpm;
+  snprintf(buf, sizeof(buf),
+           "KICKR: %s (drops: %lu)\nZwift Ride: %s (drops: %lu)\nTraining app: %s (drops: %lu)\n\n"
+           "Gear: %d of %d (ratio %.2f)\nRoad: %.1f %%\nPower: %d W\nCadence: %.0f rpm\n\nRunning for %lu s",
+           trainer.ready ? "ready" : "searching...", static_cast<unsigned long>(trainer.drops),
+           ride.ready ? "ready" : "searching...", static_cast<unsigned long>(ride.drops),
+           appConnected ? "connected" : "waiting, pair \"RogueBike\"", static_cast<unsigned long>(appDrops),
+           int(wantedGear) + 1, kGearCount, kGears[wantedGear] / 10000.0, wantedGrade / 100.0, power, cadence,
+           millis() / 1000);
+  return buf;
+}
+
+// Red = nothing, blue = KICKR only, purple = Ride only, green = both ready,
+// turquoise = app connected too, white flash = button, blinking = no Wi-Fi.
+void ledTask(void*) {
+  for (;;) {
+    uint8_t r = 0, g = 0, b = 0;
+    if (trainer.ready && ride.ready) g = 30, b = appConnected ? 30 : 0;
+    else if (trainer.ready) b = 40;
+    else if (ride.ready) r = 25, b = 25;
+    else r = 30;
+    if (lastPressMs && millis() - lastPressMs < 200) r = g = b = 60;
+    if (!remote::wifiConnected() && (millis() / 400) % 2) r = g = b = 0;
+    neopixelWrite(48, r, g, b);
+    neopixelWrite(38, r, g, b);
+    delay(50);
+  }
+}
+
+}  // namespace
+
+void setup() {
+  Serial.setTxBufferSize(4096);
+  Serial.begin(115200);
+  delay(300);
+  remote::setStatusProvider(statusText);
+  remote::begin();
+  remote::logf("\nroguebike PROXY | psram=%u heap=%u\n", ESP.getPsramSize(), ESP.getFreeHeap());
+  xTaskCreate(ledTask, "led", 3072, nullptr, 1, nullptr);
+  controlReplies = xQueueCreate(16, sizeof(ControlReply));
+
+  NimBLEDevice::init(kDeviceName);
+  startAppServer();
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  scan->setScanCallbacks(&scanCallbacks, false);
+  scan->setActiveScan(true);
+}
+
+void loop() {
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+
+  for (Peer* peer : {&trainer, &ride}) {
+    if (peer->found && !peer->connected) {
+      scan->stop();
+      connectPeer(*peer);
+      updateTrainer();
+    }
+  }
+  if ((!trainer.connected || !ride.connected) && !scan->isScanning()) scan->start(5000, false, true);
+
+  // Offer the trainer to the app only while there is a real one behind it.
+  if (trainer.ready && !appConnected && !advertising->isAdvertising()) {
+    const bool ok = advertising->start();
+    remote::logf("[%lu] APP advertising as %s: %s\n", millis(), kDeviceName, ok ? "ok" : "FAILED");
+    if (!ok) delay(500);
+  } else if (!trainer.ready && advertising->isAdvertising()) {
+    advertising->stop();
+  }
+
+  sendControlReplies();
+  updateTrainer();
+
+  static uint32_t lastStatusMs = 0;
+  if (millis() - lastStatusMs >= 2000) {
+    lastStatusMs = millis();
+    remote::logf("[%lu] STATUS kickr=%d ride=%d app=%d drops=%lu/%lu/%lu gear=%d grade=%.2f power=%d cadence=%.0f "
+                 "notif=%lu/%lu gradecmds=%lu heap=%u\n",
+                 millis(), trainer.ready, ride.ready, appConnected, static_cast<unsigned long>(trainer.drops),
+                 static_cast<unsigned long>(ride.drops), static_cast<unsigned long>(appDrops), wantedGear + 1,
+                 wantedGrade / 100.0, lastPowerW, lastCadenceRpm,
+                 static_cast<unsigned long>(trainer.notifications),
+                 static_cast<unsigned long>(ride.notifications), static_cast<unsigned long>(appGradeCommands),
+                 ESP.getFreeHeap());
+  }
+  delay(5);
+}
