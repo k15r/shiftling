@@ -31,20 +31,58 @@ constexpr Button kButtons[] = {
     {0x04000, "POWERUP_R"},     {0x08000, "ONOFF_R"},
 };
 
-// Extracts protobuf field 1 (varint bitmap) from a keypad message.
-// On the wire a 0 bit means pressed; `pressed` is returned with 1 = pressed.
-inline bool parseKeypad(const uint8_t* data, size_t len, uint32_t& pressed) {
-  if (len < 3 || data[0] != kMsgKeypad || data[1] != 0x08) return false;
-  uint64_t value = 0;
-  int shift = 0;
-  for (size_t i = 2; i < len && shift < 64; ++i, shift += 7) {
-    value |= static_cast<uint64_t>(data[i] & 0x7F) << shift;
-    if (!(data[i] & 0x80)) {
-      pressed = ~static_cast<uint32_t>(value);
-      return true;
-    }
+constexpr int kAnalogCount = 4;  // 0 = left paddle, 1 = right paddle, 2 and 3 unused
+
+struct Keypad {
+  uint32_t pressed = 0;  // 1 = pressed (inverted from the wire format)
+  int analog[kAnalogCount] = {0, 0, 0, 0};  // about -100..100, 0 = at rest
+};
+
+// Reads one protobuf varint at `pos` and advances it. False if truncated.
+inline bool readVarint(const uint8_t* data, size_t len, size_t& pos, uint64_t& value) {
+  value = 0;
+  for (int shift = 0; pos < len && shift < 64; shift += 7) {
+    const uint8_t byte = data[pos++];
+    value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+    if (!(byte & 0x80)) return true;
   }
   return false;
+}
+
+// Keypad message, as observed on Ride firmware 1.1.0:
+//   0x23, field 1 varint = button bitmap (0 bit = pressed),
+//   field 3 repeated { field 1 = analog id, field 2 = zigzag value }
+inline bool parseKeypad(const uint8_t* data, size_t len, Keypad& out) {
+  if (len < 3 || data[0] != kMsgKeypad) return false;
+  bool haveButtons = false;
+  size_t pos = 1;
+  while (pos < len) {
+    uint64_t tag, value;
+    if (!readVarint(data, len, pos, tag) || !readVarint(data, len, pos, value)) return false;
+    if (tag == 0x08) {
+      out.pressed = ~static_cast<uint32_t>(value);
+      haveButtons = true;
+    } else if ((tag & 7) == 2) {  // length-delimited: value is the length
+      if (value > len - pos) return false;
+      const size_t end = pos + static_cast<size_t>(value);
+      if (tag == 0x1A) {
+        uint64_t id = 0, raw = 0;
+        while (pos < end) {
+          uint64_t innerTag, innerValue;
+          if (!readVarint(data, end, pos, innerTag) || !readVarint(data, end, pos, innerValue)) return false;
+          if (innerTag == 0x08) id = innerValue;
+          if (innerTag == 0x10) raw = innerValue;
+        }
+        if (id < kAnalogCount) {
+          out.analog[id] = static_cast<int>(raw >> 1) ^ -static_cast<int>(raw & 1);
+        }
+      }
+      pos = end;
+    } else if ((tag & 7) != 0) {
+      return false;
+    }
+  }
+  return haveButtons;
 }
 
 }  // namespace zwift_ride

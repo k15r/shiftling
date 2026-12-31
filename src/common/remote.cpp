@@ -22,6 +22,15 @@ size_t totalWritten = 0;  // absolute offset of the next byte
 SemaphoreHandle_t lock = nullptr;
 WebServer server(80);
 bool updateAllowed = false;
+std::string (*statusProvider)() = nullptr;
+
+constexpr char kStatusPage[] = R"html(<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width"><title>roguebike</title>
+<style>body{background:#111;color:#eee;font:22px/1.6 system-ui;padding:16px}pre{font:inherit;white-space:pre-wrap}</style>
+<pre id="s">Loading...</pre><script>
+const s=document.getElementById('s');
+async function tick(){try{const r=await fetch('/status',{signal:AbortSignal.timeout(3000)});s.textContent=await r.text()}
+catch{s.textContent='No answer from the ESP32'}setTimeout(tick,700)}tick()</script>)html";
 
 bool authorized() { return server.header("X-Token") == REMOTE_TOKEN; }
 
@@ -105,6 +114,10 @@ void wifiTask(void*) {
 
   static const char* headers[] = {"X-Token"};
   server.collectHeaders(headers, 1);
+  server.on("/", HTTP_GET, [] { server.send(200, "text/html", kStatusPage); });
+  server.on("/status", HTTP_GET, [] {
+    server.send(200, "text/plain; charset=utf-8", statusProvider ? statusProvider().c_str() : "no status");
+  });
   server.on("/log", HTTP_GET, handleLog);
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateData);
 
@@ -133,6 +146,8 @@ void wifiTask(void*) {
 }
 
 }  // namespace
+
+void setStatusProvider(std::string (*provider)()) { statusProvider = provider; }
 
 bool wifiConnected() { return WiFi.status() == WL_CONNECTED; }
 

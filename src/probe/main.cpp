@@ -35,7 +35,12 @@ Peer ride{"RIDE"};
 volatile uint32_t advertisementsSeen = 0;  // shows that scanning itself works
 volatile int lastPowerW = -1;
 volatile float lastCadenceRpm = -1;
-uint32_t lastPressed = 0;
+volatile uint32_t lastPressed = 0;
+volatile uint32_t lastPress = 0;  // most recent non-empty button state
+volatile uint32_t lastPressMs = 0;
+volatile int paddle[zwift_ride::kAnalogCount] = {};
+volatile int paddlePeak[zwift_ride::kAnalogCount] = {};
+int paddleLogged[zwift_ride::kAnalogCount] = {};
 std::map<std::string, uint32_t> rawLogged;  // touched only by the NimBLE host task
 
 constexpr uint32_t kRawSamplesPerCharacteristic = 5;
@@ -104,9 +109,29 @@ void decodeIndoorBikeData(const uint8_t* d, size_t len) {
 }
 
 void decodeRide(const uint8_t* d, size_t len) {
-  uint32_t pressed;
-  if (!zwift_ride::parseKeypad(d, len, pressed) || pressed == lastPressed) return;
+  zwift_ride::Keypad keypad;
+  if (!zwift_ride::parseKeypad(d, len, keypad)) return;
+  bool moved = false;
+  for (int i = 0; i < zwift_ride::kAnalogCount; ++i) {
+    const int value = keypad.analog[i];
+    paddle[i] = value;
+    if (abs(value) > abs(paddlePeak[i])) paddlePeak[i] = value;
+    if (abs(value - paddleLogged[i]) >= 10 || (value == 0 && paddleLogged[i] != 0)) {
+      paddleLogged[i] = value;
+      moved = true;
+    }
+  }
+  if (moved) {
+    remote::logf("[%lu] RIDE PADDLES %d %d %d %d\n", millis(), keypad.analog[0], keypad.analog[1],
+                 keypad.analog[2], keypad.analog[3]);
+  }
+  const uint32_t pressed = keypad.pressed;
+  if (pressed == lastPressed) return;
   lastPressed = pressed;
+  if (pressed) {
+    lastPress = pressed;
+    lastPressMs = millis();
+  }
   remote::logf("[%lu] RIDE BUTTONS", millis());
   uint32_t known = 0;
   for (const auto& b : zwift_ride::kButtons) {
@@ -181,12 +206,27 @@ void connectPeer(Peer& peer) {
   if (!peer.client) {
     peer.client = NimBLEDevice::createClient();
     peer.client->setClientCallbacks(&clientCallbacks, false);
+    peer.client->setConnectTimeout(5000);
   }
-  if (!peer.client->connect(peer.address)) {
-    remote::logf("[%lu] %s connect FAILED err=%d\n", millis(), peer.tag, peer.client->getLastError());
+  // The Ride only advertises for a short while, so retry at once instead of
+  // waiting to see it again.
+  constexpr int kAttempts = 5;
+  bool ok = false;
+  for (int attempt = 1; attempt <= kAttempts && !ok; ++attempt) {
+    const uint32_t startedMs = millis();
+    ok = peer.client->connect(peer.address);
+    if (ok) break;
+    const int err = peer.client->getLastError();
+    remote::logf("[%lu] %s connect attempt %d FAILED after %lu ms err=%d %s\n", millis(), peer.tag, attempt,
+                 millis() - startedMs, err, NimBLEUtils::returnCodeToString(err));
+    peer.client->cancelConnect();
+    delay(300);
+  }
+  if (!ok) {
     peer.found = false;
     return;
   }
+  remote::logf("[%lu] %s connected\n", millis(), peer.tag);
   peer.connected = true;
   peer.connectedAtMs = millis();
   dumpAndSubscribe(peer);
@@ -200,13 +240,52 @@ void printStatus(const Peer& peer) {
                 static_cast<unsigned long>(peer.disconnects));
 }
 
+std::string statusText() {
+  const int power = lastPowerW;
+  const float cadence = lastCadenceRpm;
+  char buf[320];
+  std::string buttons;
+  for (const auto& b : zwift_ride::kButtons) {
+    if (lastPress & b.mask) buttons += std::string(b.name) + " ";
+  }
+  snprintf(buf, sizeof(buf),
+           "KICKR: %s (drops: %lu)\nZwift Ride: %s (drops: %lu)\n\nPower: %d W\nCadence: %.0f rpm\n"
+           "Last button: %s\nPaddles: left %d, right %d (furthest: %d, %d)\n\nRunning for %lu s",
+           trainer.connected ? "connected" : "searching...",
+           static_cast<unsigned long>(trainer.disconnects), ride.connected ? "connected" : "searching...",
+           static_cast<unsigned long>(ride.disconnects), max(power, 0), max(cadence, 0.0f),
+           buttons.empty() ? "none yet" : buttons.c_str(), paddle[0], paddle[1], paddlePeak[0],
+           paddlePeak[1], millis() / 1000);
+  return buf;
+}
+
+// RGB light: red = nothing connected, blue = KICKR, purple = Ride, green = both,
+// white flash = button press, blinking = no Wi-Fi. The pin depends on the board
+// revision (48 or 38), so both are driven.
+void ledTask(void*) {
+  for (;;) {
+    uint8_t r = 0, g = 0, b = 0;
+    if (trainer.connected && ride.connected) g = 30;
+    else if (trainer.connected) b = 40;
+    else if (ride.connected) r = 25, b = 25;
+    else r = 30;
+    if (lastPressMs && millis() - lastPressMs < 200) r = g = b = 60;
+    if (!remote::wifiConnected() && (millis() / 400) % 2) r = g = b = 0;
+    neopixelWrite(48, r, g, b);
+    neopixelWrite(38, r, g, b);
+    delay(50);
+  }
+}
+
 }  // namespace
 
 void setup() {
   Serial.setTxBufferSize(4096);
   Serial.begin(115200);
   delay(300);
+  remote::setStatusProvider(statusText);
   remote::begin();
+  xTaskCreate(ledTask, "led", 3072, nullptr, 1, nullptr);
   remote::logf("\nroguebike probe (read-only) | psram=%u heap=%u\n", ESP.getPsramSize(), ESP.getFreeHeap());
   NimBLEDevice::init("roguebike-probe");
   NimBLEScan* scan = NimBLEDevice::getScan();
@@ -216,7 +295,7 @@ void setup() {
 
 void loop() {
   NimBLEScan* scan = NimBLEDevice::getScan();
-  for (Peer* peer : {&trainer, &ride}) {
+  for (Peer* peer : {&ride, &trainer}) {
     if (peer->found && !peer->connected) {
       scan->stop();
       connectPeer(*peer);
