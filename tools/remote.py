@@ -2,21 +2,45 @@
 
 Usage: python remote.py HOST log SECONDS OUTPUT_FILE
        python remote.py HOST update FIRMWARE_BIN
+
+The board makes its own key and hands it to the first computer that asks. It is
+kept in keys.json. To use another computer, hold the BOOT button for 3 s first.
 """
+import json
 import pathlib
-import re
 import sys
 import time
 import urllib.error
 import urllib.request
 
-SECRETS = pathlib.Path(__file__).parent.parent / "include" / "secrets.h"
-TOKEN = re.search(r'REMOTE_TOKEN\s+"([^"]+)"', SECRETS.read_text(encoding="utf-8")).group(1)
+KEYS = pathlib.Path(__file__).parent.parent / "keys.json"
+key = ""
 
 
 def request(url, data=None, headers=None, timeout=5):
-    req = urllib.request.Request(url, data=data, headers={"X-Token": TOKEN, **(headers or {})})
+    req = urllib.request.Request(url, data=data, headers={"X-Token": key, **(headers or {})})
     return urllib.request.urlopen(req, timeout=timeout)
+
+
+def load_key(host):
+    global key
+    with request(f"http://{host}/api/wifi") as reply:
+        board = json.load(reply)["id"]
+    keys = json.loads(KEYS.read_text()) if KEYS.exists() else {}
+    key = keys.get(board, "")
+    try:
+        if key:
+            request(f"http://{host}/log?from=0").close()  # still valid?
+            return
+    except urllib.error.HTTPError as error:
+        if error.code != 403:
+            raise
+    try:
+        with request(f"http://{host}/pair", b"", {"X-Shiftling": "1"}) as reply:
+            key = reply.read().decode()
+    except urllib.error.HTTPError as error:
+        sys.exit(error.read().decode().strip())
+    KEYS.write_text(json.dumps({**keys, board: key}, indent=2))
 
 
 def follow_log(host, seconds, path):
@@ -51,6 +75,7 @@ def update(host, path):
         print(reply.read().decode())
 
 
+load_key(sys.argv[1])
 if sys.argv[2] == "log":
     follow_log(sys.argv[1], float(sys.argv[3]), sys.argv[4])
 else:

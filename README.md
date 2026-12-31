@@ -35,8 +35,7 @@ network open.
 
 ## Development
 
-Hardware: ESP32-S3 N16R8. Copy `include/secrets.example.h` to
-`include/secrets.h`; the Wi-Fi fields may stay empty.
+Hardware: ESP32-S3 N16R8. Nothing needs to be configured before building.
 
 ```
 pio run -e proxy -t upload                                    # over USB
@@ -46,11 +45,13 @@ node tools/mock_server.js                                     # web pages withou
 ```
 
 An update restarts the board and clears the recorded ride and the log.
+`remote.py` gets its key from the board the first time and keeps it in `keys.json`
+(not in git). For another computer, hold the BOOT button for 3 s first.
 
 ## Before giving it to anyone else
 
-- `secrets.h` is compiled into the firmware: build without Wi-Fi credentials and
-  give every board its own update token.
+- A board that was in use holds its owner's Wi-Fi password in flash. Erase it
+  first: `pio run -e proxy -t erase`, then flash it again.
 - Trainer choice in the settings. Only names containing "KICKR" are accepted
   now, and the trainer must speak the Zwift protocol. Others would need gears
   turned into grade over FTMS.

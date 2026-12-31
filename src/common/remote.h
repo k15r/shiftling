@@ -6,10 +6,12 @@
 //   GET  /wifi           choose the Wi-Fi network
 //   GET  /api/wifi       connection state;  POST ssid, password: join a network
 //   GET  /api/wifi/scan  visible networks (?start=1 begins a new scan)
+//   POST /pair           makes the key for the two below, see tools/remote.py
 //   GET  /log?from=N     log text from absolute offset N; X-Next = next offset
 //   POST /update         multipart firmware image, reboots on success
 //
-// /log and /update need the X-Token header (REMOTE_TOKEN in secrets.h).
+// /log and /update need the key in the X-Token header. Each board makes its own;
+// nothing secret is compiled in.
 //
 // Without a working network the board opens its own, "Shiftling-Setup". Holding
 // the BOOT button for 3 s opens it too.

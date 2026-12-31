@@ -10,8 +10,6 @@
 #include <esp_core_dump.h>
 #include <stdarg.h>
 
-#include "secrets.h"
-
 namespace remote {
 namespace {
 
@@ -51,7 +49,8 @@ Join joinState = Join::kIdle;
 uint32_t joinSinceMs = 0;
 uint32_t lastOnlineMs = 0;
 uint32_t lastRetryMs = 0;
-uint32_t keepSetupUntilMs = 0;
+uint32_t ownerSinceMs = 0;  // BOOT button held, 0 = not lately
+String token;               // key for /log and /update, made by this board
 volatile bool setupOpen = false;
 
 extern const char kWifiPage[] asm("_binary_web_wifi_html_start");
@@ -64,7 +63,28 @@ const s=document.getElementById('s');
 async function tick(){try{const r=await fetch('/status',{signal:AbortSignal.timeout(3000)});s.textContent=await r.text()}
 catch{s.textContent='No answer from the ESP32'}setTimeout(tick,700)}tick()</script>)html";
 
-bool authorized() { return server.header("X-Token") == REMOTE_TOKEN; }
+bool authorized() { return token.length() && server.header("X-Token") == token; }
+
+// Somebody held the BOOT button within the last minutes.
+bool ownerPresent() { return ownerSinceMs && millis() - ownerSinceMs < kManualSetupMs; }
+
+// Hands out the key for /log and /update. The first caller gets it; after that
+// a new one is made only for somebody standing next to the board.
+void handlePair() {
+  if (!requireOwnPage(server)) return;
+  if (token.length() && !ownerPresent()) {
+    return server.send(403, "text/plain", "already paired: hold the BOOT button for 3 s, then try again\n");
+  }
+  char key[33];
+  for (int i = 0; i < 4; ++i) snprintf(key + 8 * i, 9, "%08lx", static_cast<unsigned long>(esp_random()));
+  token = key;
+  Preferences prefs;
+  prefs.begin("remote", false);
+  prefs.putString("token", token);
+  prefs.end();
+  logf("[%lu] PAIRED with a new key\n", millis());
+  server.send(200, "text/plain", token);
+}
 
 void handleLog() {
   if (!authorized()) return server.send(403, "text/plain", "forbidden\n");
@@ -197,8 +217,9 @@ void manageWifi() {
   else if (!bootHeldSinceMs) bootHeldSinceMs = now;
   else if (now - bootHeldSinceMs > 3000) {
     openSetupNetwork("BOOT button");
-    keepSetupUntilMs = now + kManualSetupMs;
+    ownerSinceMs = now;
   }
+  if (!ownerPresent()) ownerSinceMs = 0;
 
   if (!setupOpen && !joining) {
     if (active.ssid.isEmpty()) openSetupNetwork("no network configured");
@@ -212,11 +233,13 @@ void manageWifi() {
   }
   static uint32_t idleSinceMs = 0;
   if (!connected || visitors) idleSinceMs = now;
-  if (now - idleSinceMs > 60000 && static_cast<int32_t>(now - keepSetupUntilMs) > 0) closeSetupNetwork();
+  if (now - idleSinceMs > 60000 && !ownerPresent()) closeSetupNetwork();
 }
 
 void handleWifiState() {
-  std::string json = "{\"connected\":";
+  String id = WiFi.macAddress();
+  id.replace(":", "");
+  std::string json = "{\"id\":" + jsonString(id.c_str()) + ",\"connected\":";
   json += wifiConnected() ? "true" : "false";
   json += ",\"ssid\":" + jsonString((wifiConnected() ? WiFi.SSID() : active.ssid).c_str());
   json += ",\"ip\":" + jsonString(wifiConnected() ? WiFi.localIP().toString().c_str() : "");
@@ -284,7 +307,9 @@ void loadCredentials() {
   prefs.begin("wifi", false);
   active = {prefs.getString("ssid", ""), prefs.getString("password", "")};
   prefs.end();
-  if (active.ssid.isEmpty()) active = {WIFI_SSID, WIFI_PASSWORD};
+  prefs.begin("remote", false);
+  token = prefs.getString("token", "");
+  prefs.end();
 }
 
 // The most recent crash stays in flash until the next one. The addresses can be
@@ -339,6 +364,7 @@ void webTask(void*) {
   server.on("/api/wifi", HTTP_GET, handleWifiState);
   server.on("/api/wifi", HTTP_POST, handleWifiJoin);
   server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
+  server.on("/pair", HTTP_POST, handlePair);
   server.on("/log", HTTP_GET, handleLog);
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateData);
   server.onNotFound(handleNotFound);
