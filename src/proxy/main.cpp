@@ -255,7 +255,7 @@ class ClientCallbacks : public NimBLEClientCallbacks {
     peer.found = false;
     if (&peer == &ride) {
       lastPressed = 0;
-      obc::update(false, false, false, false, false, false, false, false);  // release everything
+      obc::update(false, false, false, false, false, false, false, false, false, false);  // release everything
     }
     remote::logf("[%lu] %s disconnected reason=%d\n", millis(), peer.tag, reason);
   }
@@ -284,8 +284,8 @@ void updateAppButtons(const zwift_ride::Keypad& keypad) {
   static bool pulled[2] = {};
   for (int i = 0; i < 2; ++i) pulled[i] = abs(keypad.analog[i]) >= (pulled[i] ? 25 : 45);
   const uint32_t p = keypad.pressed;
-  obc::update(p & 0x02, p & 0x08, p & 0x10, p & 0x20, p & 0x40, p & 0x80, (p & 0x01) || pulled[0],
-              (p & 0x04) || pulled[1]);
+  obc::update(p & 0x02, p & 0x08, p & 0x10, p & 0x20, p & 0x40, p & 0x80, pulled[0], pulled[1],
+              p & 0x01, p & 0x04);
 }
 
 void onRideMessage(const uint8_t* d, size_t len) {

@@ -13,7 +13,7 @@ namespace {
 
 constexpr uint16_t kPort = 8089;
 constexpr int kMaxApps = 2;
-constexpr uint8_t kActions[] = {kUp, kDown, kSelect, kBack, kMenu, kCamera, kSteerLeft, kSteerRight};
+constexpr uint8_t kActions[] = {kUp, kDown, kSelect, kBack, kMenu, kCamera, kSteerLeft, kSteerRight, kNavLeft, kNavRight};
 constexpr int kActionCount = sizeof(kActions);
 
 struct Message {
@@ -112,9 +112,10 @@ void begin() {
   xTaskCreatePinnedToCore(serverTask, "obc", 6144, nullptr, 2, nullptr, 1);
 }
 
-void update(bool up, bool down, bool select, bool back, bool menu, bool camera, bool steerLeft, bool steerRight) {
+void update(bool up, bool down, bool select, bool back, bool menu, bool camera, bool steerLeft, bool steerRight,
+            bool navLeft, bool navRight) {
   static bool last[kActionCount] = {};
-  const bool now[kActionCount] = {up, down, select, back, menu, camera, steerLeft, steerRight};
+  const bool now[kActionCount] = {up, down, select, back, menu, camera, steerLeft, steerRight, navLeft, navRight};
   Message message;
   message.data[0] = 0x01;
   message.len = 1;
