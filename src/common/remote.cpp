@@ -7,6 +7,7 @@
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <esp_core_dump.h>
 #include <stdarg.h>
 
 #include "secrets.h"
@@ -286,7 +287,27 @@ void loadCredentials() {
   if (active.ssid.isEmpty()) active = {WIFI_SSID, WIFI_PASSWORD};
 }
 
+// The most recent crash stays in flash until the next one. The addresses can be
+// translated with xtensa-esp32s3-elf-addr2line and the firmware.elf it ran.
+void logLastCrash() {
+  if (esp_core_dump_image_check() != ESP_OK) return;
+  auto* crash = static_cast<esp_core_dump_summary_t*>(calloc(1, sizeof(esp_core_dump_summary_t)));
+  if (crash && esp_core_dump_get_summary(crash) == ESP_OK) {
+    std::string trace;
+    char buf[12];
+    for (uint32_t i = 0; i < crash->exc_bt_info.depth && i < 16; ++i) {
+      snprintf(buf, sizeof(buf), " %08lx", static_cast<unsigned long>(crash->exc_bt_info.bt[i]));
+      trace += buf;
+    }
+    logf("CRASH stored from an earlier run: task=%.16s cause=%lu pc=%08lx trace=%s elf=%.8s\n", crash->exc_task,
+         static_cast<unsigned long>(crash->ex_info.exc_cause), static_cast<unsigned long>(crash->exc_pc),
+         trace.c_str(), reinterpret_cast<const char*>(crash->app_elf_sha256));
+  }
+  free(crash);
+}
+
 void webTask(void*) {
+  logLastCrash();
   loadCredentials();
   pinMode(kBootButton, INPUT_PULLUP);
   WiFi.persistent(false);  // we store the credentials ourselves
