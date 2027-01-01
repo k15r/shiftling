@@ -74,20 +74,37 @@ An update restarts the board, which ends the ride and clears the log. Saved ride
 
 ## Before sharing the code
 
-- Choose a licence. Without one, nobody else may use the code.
 - Trainer choice in the settings. Only names containing "KICKR" are accepted
   now, and the trainer must speak the Zwift protocol. Others would need gears
   turned into grade over FTMS.
 - ERG mode, for workouts.
 - One Wi-Fi update out of eleven ended in an interrupt watchdog restart, cause
   unknown. The last crash is now logged after a restart.
-- Read up on patents on virtual shifting (a web search turned up US 11,986,700)
-  and check the name properly.
+- Check the name properly.
+- A ready-made firmware file would also contain the libraries below, so their
+  licence texts have to come with it.
 
 ## Protocol sources
 
 The Zwift protocol is unofficial. Facts come from
 [makinolo.com](https://www.makinolo.com/blog/2024/10/20/zwift-trainer-protocol/)
-and our own tests. Buttons follow the
+and our own tests. The vibration command, the CYCPLUS BC2 messages and hints on how
+MyWhoosh behaves come from studying
+[BikeControl](https://github.com/jonasbark/swiftcontrol); none of its code or
+images are used. Buttons follow the
 [OpenBikeControl](https://github.com/OpenBikeControl/openbikecontrol-protocol)
 specification (MIT).
+
+## Licence
+
+[Apache License 2.0](LICENSE). Contributions come under the same licence.
+
+The libraries are downloaded when building and keep their own licences:
+[NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino) (Apache 2.0) and the
+[Arduino core for the ESP32](https://github.com/espressif/arduino-esp32) (mostly
+LGPL 2.1 or later).
+
+Shiftling is an independent hobby project, not connected with or endorsed by Zwift,
+Wahoo, MyWhoosh or CYCPLUS. Their names only say what it works with and belong to
+their owners. Virtual shifting may be covered by patents in some countries, for
+example US 11,986,700. Check that yourself before any commercial use.
