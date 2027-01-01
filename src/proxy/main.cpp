@@ -92,6 +92,7 @@ volatile float appHeadwind = 0;
 volatile float appCrr = 0.004f;
 volatile float appCw = 0.51f;
 volatile int wantedGear = 0;  // 0-based
+volatile bool limitHit = false;  // a shift found no gear left; until felt
 
 volatile int lastPowerW = 0;
 volatile uint32_t lastPowerMs = 0;
@@ -344,6 +345,7 @@ void onRideMessage(const uint8_t* d, size_t len) {
   const int gear = wantedGear;
   if (harder) wantedGear = min(gear + 1, s.gearCount - 1);
   if (easier) wantedGear = max(int(wantedGear) - 1, 0);
+  if (harder != easier && wantedGear == gear) limitHit = true;
 }
 
 void onNotify(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool) {
@@ -435,13 +437,47 @@ void connectPeer(Peer& peer) {
   }
 }
 
+enum Side : uint8_t { kLeft = 0, kRight = 1, kBoth = 2 };
+
+// One short buzz. Sent without waiting for an answer, so that it never delays the
+// next shift. The pattern 0x20 stored in the controller, meant for "no gear left",
+// is not used: the Ride often ignored it.
+void vibrate(Side side) {
+  auto* chr = ride.ready ? ride.zwiftControl : nullptr;
+  if (!chr || !settings::get().vibrate) return;
+  // The last four bytes are the wave: 0 = strongest, 127 = off.
+  const uint8_t command[] = {0x12, 0x12, 0x0C, 0x0A, 0x0A, 0x08, side, 0x10, 0x00, 0x22, 4, 0, 30, 30, 0};
+  const bool ok = chr->writeValue(command, sizeof(command), false);
+  static const char* const kNames[] = {"left", "right", "both"};
+  remote::logf("[%lu] VIBRATE %s%s\n", millis(), kNames[side], ok ? "" : " FAILED");
+}
+
+// Two buzzes on both sides: there is no gear left.
+void vibrateAtLimit() {
+  constexpr uint32_t kGapMs = 180;
+  static uint32_t firstMs = 0;
+  static bool secondDue = false;
+  if (limitHit) {
+    limitHit = false;
+    vibrate(kBoth);
+    firstMs = millis();
+    secondDue = true;
+  } else if (secondDue && millis() - firstMs >= kGapMs) {
+    secondDue = false;
+    vibrate(kBoth);
+  }
+}
+
 // Sends grade and gear when they change, and both after every (re)connection.
 void updateTrainer() {
   static int sentGrade = INT32_MAX;
   static uint32_t sentRatio = 0;
   static uint32_t lastGradeMs = 0;
+  static int sentGear = -1;
   if (!trainer.ready) {
     sentGrade = INT32_MAX;
+    sentGear = -1;
+    limitHit = false;
     sentRatio = 0;
     return;
   }
@@ -457,11 +493,15 @@ void updateTrainer() {
   }
   if (ratio != sentRatio && sentGrade != INT32_MAX) {
     if (sendZwift(trainer, command, zwift_trainer::encodeGear(command, ratio))) {
+      // Only once the trainer has the gear, and not for the first one.
+      if (sentGear >= 0 && gear != sentGear) vibrate(gear > sentGear ? kRight : kLeft);
+      sentGear = gear;
       sentRatio = ratio;
       remote::logf("[%lu] GEAR %d ratio=%.2f grade=%.2f%%\n", millis(), gear + 1, ratio / 10000.0,
                    grade / 100.0);
     }
   }
+  vibrateAtLimit();
 }
 
 // ------------------------------------------------------------------ status
@@ -527,7 +567,8 @@ void handleGetSettings(WebServer& server) {
   std::string json = "{\"gears\":[";
   for (int i = 0; i < s.gearCount; ++i) json += (i ? "," : "") + std::to_string(s.gears[i]);
   json += "],\"start\":" + std::to_string(s.startGear) + ",\"hill\":" + std::to_string(s.hillPercent) +
-          ",\"ftp\":" + std::to_string(s.ftpWatts) + ",\"kg\":" + std::to_string(s.riderKg) + "}";
+          ",\"ftp\":" + std::to_string(s.ftpWatts) + ",\"kg\":" + std::to_string(s.riderKg) +
+          ",\"vibrate\":" + (s.vibrate ? "1" : "0") + "}";
   server.send(200, "application/json", json.c_str());
 }
 
@@ -552,6 +593,7 @@ void handleSetSettings(WebServer& server) {
   s.hillPercent = server.arg("hill").toInt();
   s.ftpWatts = server.arg("ftp").toInt();
   s.riderKg = server.arg("kg").toInt();
+  if (server.hasArg("vibrate")) s.vibrate = server.arg("vibrate") != "0";
   const std::string problem = settings::set(s);
   if (!problem.empty()) return server.send(400, "text/plain; charset=utf-8", problem.c_str());
   wantedGear = min(int(wantedGear), s.gearCount - 1);  // the list may be shorter now

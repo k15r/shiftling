@@ -45,6 +45,7 @@ void begin() {
   stored.hillPercent = prefs.getInt("hill", stored.hillPercent);
   stored.ftpWatts = prefs.getInt("ftp", stored.ftpWatts);
   stored.riderKg = prefs.getInt("kg", stored.riderKg);
+  stored.vibrate = prefs.getBool("vibrate", stored.vibrate);
   if (prefs.getBytesLength("keys") == sizeof(stored.keys)) {
     prefs.getBytes("keys", stored.keys, sizeof(stored.keys));
   } else if (prefs.isKey("arrowsNav") && !prefs.getBool("arrowsNav")) {  // an older setting
@@ -76,6 +77,7 @@ std::string set(const Settings& wanted) {
   prefs.putInt("hill", wanted.hillPercent);
   prefs.putInt("ftp", wanted.ftpWatts);
   prefs.putInt("kg", wanted.riderKg);
+  prefs.putBool("vibrate", wanted.vibrate);
   prefs.putBytes("keys", wanted.keys, sizeof(wanted.keys));
   prefs.end();
   return "";

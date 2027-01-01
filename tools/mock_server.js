@@ -6,7 +6,7 @@ const port = Number(process.argv[2] || 8080);
 const pages = {'/': 'hud.html', '/settings': 'settings.html', '/wifi': 'wifi.html', '/rides': 'rides.html', '/keys': 'keys.html'};
 const gears = [7500, 8700, 9900, 11100, 12300, 13800, 15300, 16800, 18600, 20400, 22200, 24000,
   26100, 28200, 30300, 32400, 34900, 37400, 39900, 42400, 45400, 48400, 51400, 54900];
-let settings = {gears, start: 12, hill: 100, ftp: 220, kg: 75};
+let settings = {gears, start: 12, hill: 100, ftp: 220, kg: 75, vibrate: 1};
 let samples = [], km = 0, m = 0, climb = 0, joules = 0, speed = 0, ride = 1;
 let wifi = {name: 'Shiftling 514', host: 'shiftling-514', connected: true, ssid: 'Beispiel-WLAN', ip: '192.168.1.50', rssi: -58, setup: false, state: 'idle'};
 
@@ -64,7 +64,7 @@ http.createServer((req, res) => {
     req.on('data', d => body += d).on('end', () => {
       const f = Object.fromEntries(new URLSearchParams(body));
       if (url.pathname === '/api/settings') {
-        settings = {gears: f.gears.split(',').map(Number), start: +f.start, hill: +f.hill, ftp: +f.ftp, kg: +f.kg};
+        settings = {gears: f.gears.split(',').map(Number), start: +f.start, hill: +f.hill, ftp: +f.ftp, kg: +f.kg, vibrate: +f.vibrate};
       } else if (url.pathname === '/api/reset') {
         return json({setup: 'Shiftling-514-Setup'});
       } else if (url.pathname === '/api/name') {

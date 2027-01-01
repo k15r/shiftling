@@ -27,6 +27,7 @@ struct Settings {
   int hillPercent = 100;      // how much of the app's road grade reaches the trainer
   int ftpWatts = 200;         // reference line in the power graph
   int riderKg = 75;           // for the estimated speed
+  bool vibrate = true;        // the controller, on every shift
   // left up right down, A B Y Z, left: two shift, power-up, Z; right: the same; paddles
   uint8_t keys[kKeyCount] = {0x12,    0x10,    0x13,    0x11,     0x14,    0x15,    0x16,    0x40,     kEasier,
                              kEasier, kEasier, kNothing, kHarder, kHarder, kHarder, kNothing, 0x18, 0x19};

@@ -196,7 +196,7 @@ void addBleService(NimBLEServer* bleServer) {
   const uint8_t nothingPressed[] = {0x01};
   bleState->setValue(nothingPressed, sizeof(nothingPressed));
   bleState->setCallbacks(&bleStateCallbacks);
-  // Vibration, which the Ride cannot do for us, and what the app says about itself.
+  // Vibration, which we do not pass on to the Ride, and what the app says about itself.
   for (const char* uuid : {"d273f682-d548-419d-b9d1-fa0472345229", "d273f683-d548-419d-b9d1-fa0472345229"}) {
     service->createCharacteristic(uuid, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR)
         ->setCallbacks(&bleWriteCallbacks);

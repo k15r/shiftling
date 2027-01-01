@@ -43,6 +43,9 @@ Rides of 5 minutes or more are saved in flash by themselves, with room for about
 Speed, distance and climb are estimates. The date comes from `pool.ntp.org`. A
 ride ends with "Neue Fahrt" or after a break of 30 minutes.
 
+The controller vibrates once the trainer has taken a new gear, right for harder and
+left for easier, and twice on both sides when there is no gear left.
+
 `/keys` shows the controllers, lights up the key that is pressed and sets what each
 does. Actions the connected app does not list are marked.
 
