@@ -41,7 +41,7 @@ button[aria-pressed=true]{background:var(--grid)}
 </section>
 <section class="card chart"><div><span class="label" id="powerInfo">Leistung in Watt</span><span style="white-space:nowrap"><button data-min="5">5′</button> <button data-min="20">20′</button> <button data-min="0">Alles</button></span></div><div class="plot"><canvas id="powerPlot" role="img" aria-label="Leistung über die Zeit"></canvas></div></section>
 <section class="card chart"><div><span class="label" id="roadInfo">Gefahrenes Höhenprofil</span></div><div class="plot"><canvas id="roadPlot" role="img" aria-label="Gefahrenes Höhenprofil"></canvas></div></section>
-<footer><button id="reset">Neue Fahrt</button><a href="/settings">Einstellungen</a><a href="/wifi">WLAN</a><span id="battery"></span></footer>
+<footer><button id="reset">Neue Fahrt</button><a href="/rides">Fahrten</a><a href="/keys">Tasten</a><a href="/settings">Einstellungen</a><a href="/wifi">WLAN</a><span id="battery"></span></footer>
 <script>
 const $=id=>document.getElementById(id),css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const C={};for(const k of['surface','ink','ink2','grid','axis','power','road'])C[k]=css('--'+k);
@@ -119,7 +119,7 @@ async function tick(){
 for(const b of document.querySelectorAll('[data-min]')){const set=()=>document.querySelectorAll('[data-min]').forEach(o=>o.setAttribute('aria-pressed',+o.dataset.min===minutes));
   b.onclick=()=>{minutes=+b.dataset.min;set();draw()};set()}
 for(const id in hover){const cv=$(id);cv.onpointermove=cv.onpointerdown=e=>{hover[id]=e.offsetX;draw()};cv.onpointerleave=()=>{hover[id]=null;draw()}}
-$('reset').onclick=async()=>{if(confirm('Aufzeichnung löschen und neue Fahrt beginnen?'))try{await fetch('/api/ride/reset',{method:'POST',headers:{'X-Shiftling':'1'}})}catch{}};
+$('reset').onclick=async()=>{if(confirm('Diese Fahrt abschließen und eine neue beginnen? Ab 5 Minuten bleibt sie unter „Fahrten“ gespeichert.'))try{await fetch('/api/ride/reset',{method:'POST',headers:{'X-Shiftling':'1'}})}catch{}};
 addEventListener('resize',draw);draw();tick();
 fetch('/api/wifi').then(r=>r.json()).then(s=>{document.title=s.name;document.querySelector('meta[name=apple-mobile-web-app-title]').content=s.name}).catch(()=>{});
 </script></body></html>

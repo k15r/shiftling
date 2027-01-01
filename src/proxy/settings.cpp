@@ -3,6 +3,8 @@
 #include <Arduino.h>
 #include <Preferences.h>
 
+#include "obc.h"
+
 namespace settings {
 namespace {
 
@@ -19,6 +21,11 @@ std::string check(const Settings& s) {
   if (s.hillPercent < 0 || s.hillPercent > 100) return "Die Steigung muss zwischen 0 und 100 % liegen.";
   if (s.ftpWatts < 50 || s.ftpWatts > 600) return "FTP muss zwischen 50 und 600 W liegen.";
   if (s.riderKg < 30 || s.riderKg > 200) return "Das Gewicht muss zwischen 30 und 200 kg liegen.";
+  for (const uint8_t key : s.keys) {
+    if (key != kNothing && key != kHarder && key != kEasier && !memchr(obc::kActions, key, obc::kActionCount)) {
+      return "Diese Tastenfunktion gibt es nicht.";
+    }
+  }
   return "";
 }
 
@@ -38,7 +45,12 @@ void begin() {
   stored.hillPercent = prefs.getInt("hill", stored.hillPercent);
   stored.ftpWatts = prefs.getInt("ftp", stored.ftpWatts);
   stored.riderKg = prefs.getInt("kg", stored.riderKg);
-  stored.arrowsNavigate = prefs.getBool("arrowsNav", stored.arrowsNavigate);
+  if (prefs.getBytesLength("keys") == sizeof(stored.keys)) {
+    prefs.getBytes("keys", stored.keys, sizeof(stored.keys));
+  } else if (prefs.isKey("arrowsNav") && !prefs.getBool("arrowsNav")) {  // an older setting
+    stored.keys[0] = obc::kSteerLeft;
+    stored.keys[2] = obc::kSteerRight;
+  }
   prefs.end();
   if (check(stored).empty()) current = stored;
 }
@@ -64,7 +76,7 @@ std::string set(const Settings& wanted) {
   prefs.putInt("hill", wanted.hillPercent);
   prefs.putInt("ftp", wanted.ftpWatts);
   prefs.putInt("kg", wanted.riderKg);
-  prefs.putBool("arrowsNav", wanted.arrowsNavigate);
+  prefs.putBytes("keys", wanted.keys, sizeof(wanted.keys));
   prefs.end();
   return "";
 }

@@ -1,4 +1,5 @@
-// Records the current ride once per second, for the graphs on the HUD.
+// Records the current ride once per second, for the graphs on the HUD,
+// and saves it to flash along the way.
 #pragma once
 
 #include <stddef.h>
@@ -41,6 +42,6 @@ void begin();
 void tick(const Input& input, float dt);  // call about once per second
 Totals totals();
 size_t copySamples(uint32_t from, Sample* out, size_t max);
-void reset();
+void reset();  // ends the ride, which stays saved, and begins a new one
 
 }  // namespace ride_log

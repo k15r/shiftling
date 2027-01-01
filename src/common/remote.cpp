@@ -4,6 +4,7 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include <LittleFS.h>
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -123,11 +124,12 @@ void handleName() {
   ESP.restart();
 }
 
-// Forgets Wi-Fi, name, key and settings, as if just flashed. A stored crash may
+// Forgets Wi-Fi, name, key, settings and rides, as if just flashed. A stored crash may
 // hold parts of the memory, so it goes too. The caller restarts the board.
 bool forgetEverything() {
   const esp_err_t result = nvs_flash_erase();
   esp_core_dump_image_erase();
+  LittleFS.format();
   logf("[%lu] RESET everything stored is erased: %s\n", millis(), esp_err_to_name(result));
   return result == ESP_OK;
 }
@@ -481,6 +483,7 @@ void webTask(void*) {
         logf("[%lu] WIFI connected ip=%s rssi=%d\n", millis(), WiFi.localIP().toString().c_str(),
              WiFi.RSSI());
         if (!servicesUp) {
+          configTime(0, 0, "pool.ntp.org");  // rides need a date
           MDNS.begin(dashedName(true).c_str());
           MDNS.addService("http", "tcp", 80);
           servicesUp = true;
@@ -569,7 +572,7 @@ void begin() {
     Serial.println("PSRAM allocation failed: Wi-Fi log disabled");
     return;
   }
-  xTaskCreatePinnedToCore(webTask, "remote", 8192, nullptr, 1, nullptr, 1);
+  xTaskCreatePinnedToCore(webTask, "remote", 12288, nullptr, 1, nullptr, 1);
 }
 
 }  // namespace remote

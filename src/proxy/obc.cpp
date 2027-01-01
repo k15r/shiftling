@@ -8,6 +8,7 @@
 #include <string>
 
 #include "../common/remote.h"
+#include "bc2.h"
 
 namespace obc {
 
@@ -17,8 +18,6 @@ namespace {
 
 constexpr uint16_t kPort = 8089;
 constexpr int kMaxApps = 2;
-constexpr uint8_t kActions[] = {kUp, kDown, kSelect, kBack, kMenu, kCamera, kSteerLeft, kSteerRight, kNavLeft, kNavRight};
-constexpr int kActionCount = sizeof(kActions);
 
 struct Message {
   uint8_t data[1 + 2 * kActionCount];
@@ -30,6 +29,8 @@ WiFiServer server(kPort, kMaxApps);
 WiFiClient apps[kMaxApps];
 bool inUse[kMaxApps] = {};
 volatile int appCount = 0;  // over Wi-Fi
+App lastApp;
+portMUX_TYPE appLock = portMUX_INITIALIZER_UNLOCKED;
 NimBLECharacteristic* bleState = nullptr;
 constexpr int kMaxBleLinks = 4;
 constexpr uint16_t kNoLink = BLE_HS_CONN_HANDLE_NONE;
@@ -60,6 +61,22 @@ bool setBleLink(uint16_t link, bool listening) {
 // Only button presses are sent: MyWhoosh 5.7.0 ignored Gear Set, and the
 // optional status message is left out while we find out what it reacts to.
 
+// 04, version, length, name, length, version of the app, count, actions
+void readAppInfo(const uint8_t* d, int len) {
+  if (len < 4 || d[0] != 0x04) return;
+  App info;
+  int pos = 3 + d[2];
+  if (d[2] > 32 || pos >= len) return;
+  memcpy(info.name, d + 3, d[2]);
+  pos += 1 + d[pos];
+  if (pos >= len) return;
+  info.actionCount = min<int>(d[pos], min<int>(len - pos - 1, sizeof(info.actions)));
+  memcpy(info.actions, d + pos + 1, info.actionCount);
+  portENTER_CRITICAL(&appLock);
+  lastApp = info;
+  portEXIT_CRITICAL(&appLock);
+}
+
 // Logs what the app tells us, including which actions it says it supports.
 void logMessage(const char* way, const uint8_t* data, int len) {
   std::string raw, text;
@@ -69,6 +86,7 @@ void logMessage(const char* way, const uint8_t* data, int len) {
     raw += buf;
     text += isprint(data[i]) ? static_cast<char>(data[i]) : '.';
   }
+  readAppInfo(data, len);
   remote::logf("[%lu] BUTTONS %s app message: %s'%s'\n", millis(), way, raw.c_str(), text.c_str());
 }
 
@@ -185,20 +203,31 @@ void addBleService(NimBLEServer* bleServer) {
   }
 }
 
-void update(bool up, bool down, bool select, bool back, bool menu, bool camera, bool steerLeft, bool steerRight,
-            bool navLeft, bool navRight) {
+void update(const uint8_t* held, int count) {
+  const auto has = [&](uint8_t action) { return count > 0 && memchr(held, action, count) != nullptr; };
+  // An app that took us as a steering device gets left and right only that way.
+  const bool steering = bc2::update(has(kSteerLeft) || has(kNavLeft), has(kSteerRight) || has(kNavRight));
   static bool last[kActionCount] = {};
-  const bool now[kActionCount] = {up, down, select, back, menu, camera, steerLeft, steerRight, navLeft, navRight};
   Message message;
   message.data[0] = 0x01;
   message.len = 1;
   for (int i = 0; i < kActionCount; ++i) {
-    if (now[i] == last[i]) continue;
-    last[i] = now[i];
-    message.data[message.len++] = kActions[i];
-    message.data[message.len++] = now[i] ? 0x01 : 0x00;
+    const uint8_t a = kActions[i];
+    const bool sideways = a == kSteerLeft || a == kSteerRight || a == kNavLeft || a == kNavRight;
+    const bool now = has(a) && !(steering && sideways);
+    if (now == last[i]) continue;
+    last[i] = now;
+    message.data[message.len++] = a;
+    message.data[message.len++] = now ? 0x01 : 0x00;
   }
   if (message.len > 1 && connectedApps() > 0) xQueueSend(outgoing, &message, 0);
+}
+
+App app() {
+  portENTER_CRITICAL(&appLock);
+  const App copy = lastApp;
+  portEXIT_CRITICAL(&appLock);
+  return connectedApps() > 0 ? copy : App();
 }
 
 int connectedApps() { return appCount + countBleLinks(); }

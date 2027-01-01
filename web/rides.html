@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Shiftling Fahrten</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0 auto;max-width:520px;padding:20px 16px;background:#0b0b0b;color:#efefef;font:17px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+h1{font-size:24px;margin:0 0 8px}a{color:#6aabf1}p{color:#9c9c9c}
+article{background:#191919;border-radius:12px;padding:12px 14px;margin-top:10px}h2{font-size:17px;margin:0}
+article p{margin:2px 0 10px;font-size:15px}.row{display:grid;grid-template-columns:2fr 1fr;gap:8px}
+.row a,button{font:inherit;font-size:15px;padding:9px;border-radius:10px;border:1px solid #474747;background:none;color:#efefef;text-align:center;text-decoration:none;cursor:pointer}
+</style></head><body>
+<h1>Fahrten</h1><a href="/">Zur Anzeige</a> · <a href="/settings">Einstellungen</a>
+<div id="list"><p>Lade …</p></div><p id="space"></p>
+<script>
+const $=id=>document.getElementById(id),num=(v,d=0)=>v.toLocaleString('de-DE',{minimumFractionDigits:d,maximumFractionDigits:d});
+const make=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;return e};
+const time=s=>{const h=Math.floor(s/3600),m=Math.round(s%3600/60);return h?`${h} h ${m} min`:`${m} min`};
+async function load(){
+  let d;try{d=await(await fetch('/api/rides',{signal:AbortSignal.timeout(30000)})).json()}catch{$('list').replaceChildren(make('p','Der ESP32 antwortet nicht.'));return}
+  $('list').replaceChildren(...d.rides.map(r=>{
+    const a=document.createElement('article'),row=make('div','');row.className='row';
+    const date=r.start?new Date(r.start*1000).toLocaleString('de-DE',{weekday:'short',day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'}):`Fahrt ${r.id} (Datum unbekannt)`;
+    const get=make('a','FIT-Datei laden');get.href='/api/ride.fit?id='+r.id;
+    a.append(make('h2',date+(r.open?' · läuft noch':'')),make('p',`${time(r.seconds)} · Ø ${r.average} W · max. ${r.max} W · ca. ${num(r.distance/1000,1)} km · ca. ${r.climb} Hm`),row);row.append(get);
+    if(!r.open){const del=make('button','Löschen');row.append(del);
+      del.onclick=async()=>{if(!confirm(`Fahrt vom ${date} endgültig löschen?`))return;
+        try{const x=await fetch('/api/ride/delete',{method:'POST',headers:{'X-Shiftling':'1'},body:new URLSearchParams({id:r.id})});if(!x.ok)alert(await x.text())}catch{alert('Der ESP32 antwortet nicht.')}load()}}
+    return a}));
+  if(!d.rides.length)$('list').replaceChildren(make('p','Noch keine Fahrten. Ab 5 Minuten wird jede Fahrt automatisch gespeichert.'));
+  $('space').textContent=`Speicher: noch Platz für etwa ${Math.max(0,Math.floor((d.total-d.used-256000)/43200))} Stunden. Ist er voll, wird die älteste Fahrt gelöscht.`}
+load();
+</script></body></html>

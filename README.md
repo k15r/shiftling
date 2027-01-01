@@ -34,9 +34,21 @@ The three characters come from the chip's hardware address, so several boards ca
 share a home. The name can be changed in the settings. Two boards near the same
 bike still compete for the trainer and the Ride: power only one.
 
-To forget the Wi-Fi network, name, key and settings, use the button at the end of
+To forget the Wi-Fi network, name, key, settings and rides, use the button at the end of
 the settings page, or hold the BOOT button until the LED turns steady white after
 10 s and let go. Holding it for more than 30 s does nothing.
+
+Rides of 5 minutes or more are saved in flash by themselves, with room for about
+75 hours; then the oldest goes. `/rides` lists them and offers each as a FIT file.
+Speed, distance and climb are estimates. The date comes from `pool.ntp.org`. A
+ride ends with "Neue Fahrt" or after a break of 30 minutes.
+
+`/keys` shows the controllers, lights up the key that is pressed and sets what each
+does. Actions the connected app does not list are marked.
+
+MyWhoosh 5.7.0 steers over Wi-Fi but ignores the choice at junctions. To try it
+over Bluetooth, pair the board there a second time, as a steering device: it also
+presents itself as a CYCPLUS BC2. Not confirmed yet.
 
 LED: red = nothing found, blue = trainer only, purple = Ride only, green = both,
 turquoise = app connected too, blinking = no Wi-Fi, blinking yellow = setup
@@ -53,7 +65,7 @@ python tools/remote.py HOST log SECONDS FILE                  # read the log
 node tools/mock_server.js                                     # web pages without a bike
 ```
 
-An update restarts the board and clears the recorded ride and the log.
+An update restarts the board, which ends the ride and clears the log. Saved rides stay.
 `remote.py` gets its key from the board the first time and keeps it in `keys.json`
 (not in git). For another computer, hold the BOOT button for 3 s first.
 

@@ -15,8 +15,10 @@
 #include <string>
 
 #include "../common/remote.h"
+#include "bc2.h"
 #include "obc.h"
 #include "ride_log.h"
+#include "ride_store.h"
 #include "settings.h"
 #include "zwift_ride.h"
 #include "zwift_trainer.h"
@@ -29,10 +31,6 @@ constexpr int kMinGrade = -1000;
 constexpr int kMaxGrade = 1500;
 constexpr uint32_t kMinSendIntervalMs = 200;
 constexpr int kBikeKg = 8;
-
-// Shift and power-up buttons: right side harder, left side easier.
-constexpr uint32_t kHarderMask = 0x1000 | 0x2000 | 0x4000;
-constexpr uint32_t kEasierMask = 0x0100 | 0x0200 | 0x0400;
 
 const NimBLEUUID kFtms(static_cast<uint16_t>(0x1826));
 const NimBLEUUID kFtmsFeature(static_cast<uint16_t>(0x2ACC));
@@ -99,7 +97,8 @@ volatile int lastPowerW = 0;
 volatile uint32_t lastPowerMs = 0;
 volatile float lastCadenceRpm = 0;
 volatile uint32_t lastCadenceMs = 0;
-volatile uint32_t lastPressed = 0;
+volatile uint32_t lastPressed = 0;   // bits as in settings::Settings::keys
+volatile uint32_t recentlyPressed = 0;  // since the keys page last asked
 volatile uint32_t lastPressMs = 0;
 volatile int rideBattery = -1;  // percent, left controller
 
@@ -138,6 +137,7 @@ class AppServerCallbacks : public NimBLEServerCallbacks {
   }
   void onDisconnect(NimBLEServer*, NimBLEConnInfo& info, int reason) override {
     obc::bleLinkClosed(info.getConnHandle());
+    bc2::linkClosed(info.getConnHandle());
     appLinks = max(0, appLinks - 1);
     appConnected = appLinks > 0;
     appDrops = appDrops + 1;
@@ -245,6 +245,7 @@ void startAppServer() {
   const uint8_t unknownLevel = 100;
   appBattery->setValue(&unknownLevel, 1);
   obc::addBleService(server);
+  bc2::addService(server);
 
   server->start();
 
@@ -256,9 +257,11 @@ void startAppServer() {
   data.setServiceData(kFtms, machine, sizeof(machine));
   data.setName(remote::deviceName());
   NimBLEDevice::getAdvertising()->setAdvertisementData(data);
-  // No room left in the advertisement itself for the long identifier.
+  // No room left in the advertisement itself for a long identifier, and only one
+  // fits here. MyWhoosh looks for the BC2. OpenBikeControl over Bluetooth is
+  // still offered, but apps that search for its identifier will not find it.
   NimBLEAdvertisementData more;
-  more.addServiceUUID(NimBLEUUID(obc::kBleServiceUuid));
+  more.addServiceUUID(NimBLEUUID(bc2::kServiceUuid));
   NimBLEDevice::getAdvertising()->setScanResponseData(more);
 }
 
@@ -288,7 +291,7 @@ class ClientCallbacks : public NimBLEClientCallbacks {
     peer.found = false;
     if (&peer == &ride) {
       lastPressed = 0;
-      obc::update(false, false, false, false, false, false, false, false, false, false);  // release everything
+      obc::update(nullptr, 0);  // release everything
     }
     remote::logf("[%lu] %s disconnected reason=%d\n", millis(), peer.tag, reason);
   }
@@ -310,31 +313,37 @@ class ScanCallbacks : public NimBLEScanCallbacks {
   }
 } scanCallbacks;
 
-// Everything except the shift buttons goes to the app: gears stay with us, so
-// nothing can shift twice. A paddle counts as pulled in either direction and
-// lets go at a lower value, so that it cannot flicker.
-void updateAppButtons(const zwift_ride::Keypad& keypad) {
-  static bool pulled[2] = {};
-  for (int i = 0; i < 2; ++i) pulled[i] = abs(keypad.analog[i]) >= (pulled[i] ? 25 : 45);
-  const uint32_t p = keypad.pressed;
-  const bool left = p & 0x01;
-  const bool right = p & 0x04;
-  const bool navigate = settings::get().arrowsNavigate;
-  obc::update(p & 0x02, p & 0x08, p & 0x10, p & 0x20, p & 0x40, p & 0x80, pulled[0] || (left && !navigate),
-              pulled[1] || (right && !navigate), left && navigate, right && navigate);
-}
-
+// A paddle counts as pulled in either direction and lets go at a lower value, so
+// that it cannot flicker.
 void onRideMessage(const uint8_t* d, size_t len) {
   zwift_ride::Keypad keypad;
   if (!zwift_ride::parseKeypad(d, len, keypad)) return;
-  updateAppButtons(keypad);
-  const uint32_t newlyPressed = keypad.pressed & ~lastPressed;
-  lastPressed = keypad.pressed;
-  if (!newlyPressed) return;
-  lastPressMs = millis();
+  static bool pulled[2] = {};
+  for (int i = 0; i < 2; ++i) pulled[i] = abs(keypad.analog[i]) >= (pulled[i] ? 25 : 45);
+  const uint32_t pressed = (keypad.pressed & 0xFFFF) | (pulled[0] ? 1u << settings::kPaddleLeft : 0) |
+                           (pulled[1] ? 1u << settings::kPaddleRight : 0);
+  const uint32_t before = lastPressed;
+  if (pressed == before) return;
+  const uint32_t newlyPressed = pressed & ~before;
+  lastPressed = pressed;
+  recentlyPressed = recentlyPressed | newlyPressed;
+  if (newlyPressed) lastPressMs = millis();
+
+  const settings::Settings s = settings::get();
+  uint8_t held[settings::kKeyCount];
+  int count = 0;
+  bool harder = false, easier = false;  // two keys at once still shift once
+  for (int i = 0; i < settings::kKeyCount; ++i) {
+    const uint8_t action = s.keys[i];
+    const bool isNew = newlyPressed >> i & 1;
+    if (action == settings::kHarder) harder = harder || isNew;
+    else if (action == settings::kEasier) easier = easier || isNew;
+    else if (action != settings::kNothing && (pressed >> i & 1)) held[count++] = action;
+  }
+  obc::update(held, count);
   const int gear = wantedGear;
-  if (newlyPressed & kHarderMask) wantedGear = min(gear + 1, settings::get().gearCount - 1);
-  if (newlyPressed & kEasierMask) wantedGear = max(gear - 1, 0);
+  if (harder) wantedGear = min(gear + 1, s.gearCount - 1);
+  if (easier) wantedGear = max(int(wantedGear) - 1, 0);
 }
 
 void onNotify(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool) {
@@ -477,6 +486,8 @@ std::string statusText() {
 // --------------------------------------------------------------- web pages
 
 extern const char kHudPage[] asm("_binary_web_hud_html_start");
+extern const char kKeysPage[] asm("_binary_web_keys_html_start");
+extern const char kRidesPage[] asm("_binary_web_rides_html_start");
 extern const char kSettingsPage[] asm("_binary_web_settings_html_start");
 
 void handleLive(WebServer& server) {
@@ -516,14 +527,13 @@ void handleGetSettings(WebServer& server) {
   std::string json = "{\"gears\":[";
   for (int i = 0; i < s.gearCount; ++i) json += (i ? "," : "") + std::to_string(s.gears[i]);
   json += "],\"start\":" + std::to_string(s.startGear) + ",\"hill\":" + std::to_string(s.hillPercent) +
-          ",\"ftp\":" + std::to_string(s.ftpWatts) + ",\"kg\":" + std::to_string(s.riderKg) +
-          ",\"arrows\":\"" + (s.arrowsNavigate ? "navigate" : "steer") + "\"}";
+          ",\"ftp\":" + std::to_string(s.ftpWatts) + ",\"kg\":" + std::to_string(s.riderKg) + "}";
   server.send(200, "application/json", json.c_str());
 }
 
 void handleSetSettings(WebServer& server) {
   if (!remote::requireOwnPage(server)) return;
-  settings::Settings s;
+  settings::Settings s = settings::get();
   // Gear ratios x10000, separated by commas.
   s.gearCount = 0;
   const String gears = server.arg("gears");
@@ -542,18 +552,64 @@ void handleSetSettings(WebServer& server) {
   s.hillPercent = server.arg("hill").toInt();
   s.ftpWatts = server.arg("ftp").toInt();
   s.riderKg = server.arg("kg").toInt();
-  s.arrowsNavigate = server.arg("arrows") != "steer";
   const std::string problem = settings::set(s);
   if (!problem.empty()) return server.send(400, "text/plain; charset=utf-8", problem.c_str());
   wantedGear = min(int(wantedGear), s.gearCount - 1);  // the list may be shorter now
-  remote::logf("[%lu] SETTINGS saved: %d gears, start %d, hills %d%%, arrows %s\n", millis(), s.gearCount,
-               s.startGear, s.hillPercent, s.arrowsNavigate ? "navigate" : "steer");
+  remote::logf("[%lu] SETTINGS saved: %d gears, start %d, hills %d%%\n", millis(), s.gearCount,
+               s.startGear, s.hillPercent);
+  server.send(200, "text/plain", "ok");
+}
+
+std::string numberList(const uint8_t* values, int count) {
+  std::string out = "[";
+  for (int i = 0; i < count; ++i) out += (i ? "," : "") + std::to_string(values[i]);
+  return out + "]";
+}
+
+// Also tells which keys are held, for the picture on the keys page.
+void handleGetKeys(WebServer& server) {
+  const settings::Settings s = settings::get(), standard;
+  const obc::App app = obc::app();
+  const uint32_t pressed = lastPressed | recentlyPressed;
+  recentlyPressed = 0;
+  const std::string json = "{\"keys\":" + numberList(s.keys, settings::kKeyCount) +
+                           ",\"standard\":" + numberList(standard.keys, settings::kKeyCount) +
+                           ",\"pressed\":" + std::to_string(pressed) +
+                           ",\"ride\":" + (ride.ready ? "true" : "false") +
+                           ",\"app\":" + remote::jsonString(app.name) +
+                           ",\"known\":" + numberList(app.actions, app.actionCount) + "}";
+  server.send(200, "application/json", json.c_str());
+}
+
+void handleSetKeys(WebServer& server) {
+  if (!remote::requireOwnPage(server)) return;
+  settings::Settings s = settings::get();
+  const String list = server.arg("keys");
+  const char* p = list.c_str();
+  int count = 0;
+  while (*p && count <= settings::kKeyCount) {
+    char* end;
+    const unsigned long value = strtoul(p, &end, 10);
+    if (end == p || value > 255) break;
+    if (count < settings::kKeyCount) s.keys[count] = value;
+    ++count;
+    p = *end == ',' ? end + 1 : end;
+  }
+  const std::string problem =
+      *p || count != settings::kKeyCount ? "Die Tastenliste ist unvollständig." : settings::set(s);
+  if (!problem.empty()) return server.send(400, "text/plain; charset=utf-8", problem.c_str());
+  remote::logf("[%lu] KEYS saved: %s\n", millis(), hex(s.keys, sizeof(s.keys)).c_str());
   server.send(200, "text/plain", "ok");
 }
 
 void addRoutes(WebServer& server) {
+  server.on("/keys", HTTP_GET, [&server] { server.send_P(200, "text/html", kKeysPage); });
+  server.on("/api/keys", HTTP_GET, [&server] { handleGetKeys(server); });
+  server.on("/api/keys", HTTP_POST, [&server] { handleSetKeys(server); });
   server.on("/", HTTP_GET, [&server] { server.send_P(200, "text/html", kHudPage); });
   server.on("/settings", HTTP_GET, [&server] { server.send_P(200, "text/html", kSettingsPage); });
+  server.on("/rides", HTTP_GET, [&server] { server.send_P(200, "text/html", kRidesPage); });
+  ride_store::addRoutes(server);
   server.on("/api/live", HTTP_GET, [&server] { handleLive(server); });
   server.on("/api/history", HTTP_GET, [&server] { handleHistory(server); });
   server.on("/api/settings", HTTP_GET, [&server] { handleGetSettings(server); });
@@ -578,6 +634,17 @@ void rideTask(void*) {
     in.road.headwind = appHeadwind;
     in.road.crr = appCrr;
     in.road.cw = appCw;
+#ifdef SIMULATE_RIDE
+    for (int i = 0; i < 20; ++i) {
+      static uint32_t t = 0;
+      ++t;
+      in.powerW = 180 + 60 * sinf(t / 40.0f);
+      in.cadence = 85;
+      in.road.gradePercent = 3 * sinf(t / 150.0f);
+      ride_log::tick(in, 1.0f);
+    }
+    continue;
+#endif
     ride_log::tick(in, 1.0f);
   }
 }
@@ -619,7 +686,8 @@ void setup() {
   remote::begin();
   remote::logf("\nshiftling PROXY | %s | psram=%u heap=%u reset=%d\n", remote::deviceName().c_str(), ESP.getPsramSize(), ESP.getFreeHeap(),
                esp_reset_reason());
-  xTaskCreate(rideTask, "ride", 4096, nullptr, 1, nullptr);
+  ride_store::begin();
+  xTaskCreate(rideTask, "ride", 8192, nullptr, 1, nullptr);
   xTaskCreate(ledTask, "led", 3072, nullptr, 1, nullptr);
   controlReplies = xQueueCreate(16, sizeof(ControlReply));
   obc::begin();
@@ -638,9 +706,18 @@ void loop() {
   for (Peer* peer : {&trainer, &ride}) {
     if (peer->found && !peer->connected) {
       scan->stop();
+      delay(50);
       connectPeer(*peer);
       updateTrainer();
     }
+  }
+  // The search has no time limit but is restarted here, to drop old results. If it
+  // ended by itself, the library could still be reading the results in its own
+  // task while start() deletes them, which crashed the board.
+  static uint32_t scanSinceMs = 0;
+  if (scan->isScanning() && millis() - scanSinceMs > 10000) {
+    scan->stop();
+    delay(50);
   }
   if ((!trainer.connected || !ride.connected) && !scan->isScanning()) {
     // By default the search listens all the time. Wi-Fi shares the antenna, and a
@@ -648,13 +725,14 @@ void loop() {
     const bool sharing = remote::setupNetworkOpen();
     scan->setInterval(sharing ? 300 : 0);  // ms, 0 = default
     scan->setWindow(sharing ? 30 : 0);
-    scan->start(5000, false, true);
+    scan->start(0, false, true);
+    scanSinceMs = millis();
   }
   // Offer the trainer to the app only while there is a real one behind it.
   // An app that already uses the trainer still has to find us as a controller,
   // so stay visible, more quietly, until one listens to the buttons. One link
   // is kept free for that.
-  const bool wantButtons = appLinks == 1 && !obc::bluetoothApps();
+  const bool wantButtons = appLinks == 1 && !obc::bluetoothApps() && !bc2::listening();
   static uint32_t retryAtMs = 0;
   if (trainer.ready && (appLinks == 0 || wantButtons) && !advertising->isAdvertising() &&
       static_cast<int32_t>(millis() - retryAtMs) >= 0) {
@@ -670,6 +748,7 @@ void loop() {
   }
 
   sendControlReplies();
+  bc2::loop();
   updateTrainer();
 
   static uint32_t lastStatusMs = 0;
