@@ -23,7 +23,10 @@ float coastSeconds = 0;
 uint32_t lastMovingMs = 0;
 uint32_t startedMs = 0;
 uint32_t saved = 0;  // samples already in flash
-volatile bool resetWanted = false;
+bool saveFailed = false;  // any part of this ride
+Ended ended = {};
+enum Request { kNone, kStart, kEnd };
+volatile Request request = kNone;
 
 void clear() {
   const uint32_t id = now.rideId;
@@ -32,16 +35,17 @@ void clear() {
   elevationM = 0;
   coastSeconds = 0;
   saved = 0;
+  saveFailed = false;
 }
 
 // Writing takes a while, so it happens without the lock. Only this task adds or
 // removes samples.
 void save() {
-  if (!samples || now.samples < ride_store::kMinSeconds || saved == now.samples) return;
+  if (!samples || (!now.training && now.samples < ride_store::kMinSeconds) || saved == now.samples) return;
   const time_t clock = time(nullptr);
   const uint32_t startedAt = clock > 1700000000 ? clock - (millis() - startedMs) / 1000 : 0;
   // After a failure the samples are skipped: a retry would store them twice.
-  ride_store::append(samples + saved, now.samples - saved, startedAt);
+  if (!ride_store::append(samples + saved, now.samples - saved, startedAt, now.training)) saveFailed = true;
   saved = now.samples;
 }
 
@@ -49,6 +53,8 @@ void finish() {
   save();
   ride_store::close();
   xSemaphoreTake(lock, portMAX_DELAY);
+  // Without a single sample there was nothing to save.
+  if (now.training) ended = {ended.count + 1, now.seconds, now.distanceM, now.samples > 0 && !saveFailed};
   clear();
   xSemaphoreGive(lock);
 }
@@ -63,11 +69,13 @@ void begin() {
 
 void tick(const Input& in, float dt) {
   const bool pedalling = in.powerW > 0 || in.cadence > 0;
-  if (resetWanted || (pedalling && now.seconds && millis() - lastMovingMs > kNewRideAfterMs)) {
-    resetWanted = false;
-    finish();
-  }
+  const Request wanted = request;
+  request = kNone;
+  const bool change = wanted != kNone && (wanted == kStart) != now.training;
+  // A training lasts until the rider ends it, whatever the breaks.
+  if (change || (pedalling && !now.training && now.seconds && millis() - lastMovingMs > kNewRideAfterMs)) finish();
   xSemaphoreTake(lock, portMAX_DELAY);
+  if (change) now.training = wanted == kStart;
   if (!now.seconds) startedMs = millis();
   coastSeconds = pedalling ? 0 : coastSeconds + dt;
   // Only pedalling starts a ride: a slope alone must not set the bike off.
@@ -103,6 +111,13 @@ Totals totals() {
   return copy;
 }
 
+Ended lastTraining() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const Ended copy = ended;
+  xSemaphoreGive(lock);
+  return copy;
+}
+
 size_t copySamples(uint32_t from, Sample* out, size_t max) {
   xSemaphoreTake(lock, portMAX_DELAY);
   const size_t count = from < now.samples ? min(static_cast<size_t>(now.samples - from), max) : 0;
@@ -111,6 +126,6 @@ size_t copySamples(uint32_t from, Sample* out, size_t max) {
   return count;
 }
 
-void reset() { resetWanted = true; }
+void setTraining(bool on) { request = on ? kStart : kEnd; }
 
 }  // namespace ride_log

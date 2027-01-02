@@ -15,7 +15,8 @@ namespace {
 
 using ride_log::Sample;
 
-constexpr uint32_t kMagic = 0x31524853;  // "SHR1"
+constexpr uint32_t kMagic = 0x31524853;          // "SHR1"
+constexpr uint32_t kTrainingMagic = 0x31544853;  // "SHT1", otherwise the same
 constexpr size_t kKeepFree = 250 * 1024;
 
 struct Header {
@@ -58,12 +59,19 @@ void makeRoom() {
   }
 }
 
+bool isTraining(int id) {
+  File f = LittleFS.open(pathOf(id));
+  uint32_t magic = 0;
+  return f && f.read(reinterpret_cast<uint8_t*>(&magic), sizeof(magic)) == sizeof(magic) && magic == kTrainingMagic;
+}
+
 // Calls visit(second, sample) for every sample.
 template <typename Visit>
 bool readRide(int id, uint32_t& startUnix, Visit visit) {
   File f = LittleFS.open(pathOf(id));
   Header header;
-  if (!f || f.read(reinterpret_cast<uint8_t*>(&header), sizeof(header)) != sizeof(header) || header.magic != kMagic) {
+  if (!f || f.read(reinterpret_cast<uint8_t*>(&header), sizeof(header)) != sizeof(header) ||
+      (header.magic != kMagic && header.magic != kTrainingMagic)) {
     return false;
   }
   startUnix = header.startUnix;
@@ -117,10 +125,10 @@ void handleList(WebServer& server) {
     char buf[200];
     snprintf(buf, sizeof(buf),
              "%s{\"id\":%d,\"start\":%lu,\"seconds\":%lu,\"distance\":%lu,\"climb\":%u,\"average\":%u,\"max\":%u,"
-             "\"open\":%s}",
+             "\"open\":%s,\"training\":%s}",
              first ? "" : ",", *it, static_cast<unsigned long>(s.startUnix), static_cast<unsigned long>(s.seconds),
              static_cast<unsigned long>(s.distanceDm / 10), s.climbM, s.averageW, s.maxW,
-             *it == openId ? "true" : "false");
+             *it == openId ? "true" : "false", isTraining(*it) ? "true" : "false");
     json += buf;
     first = false;
   }
@@ -183,7 +191,7 @@ void begin() {
   else remote::logf("RIDES %u stored, %u of %u KB used\n", ids().size(), LittleFS.usedBytes() / 1024, LittleFS.totalBytes() / 1024);
 }
 
-bool append(const Sample* samples, size_t count, uint32_t startedAt) {
+bool append(const Sample* samples, size_t count, uint32_t startedAt, bool training) {
   if (!mounted) return false;
   makeRoom();
   int id = openId;
@@ -196,7 +204,7 @@ bool append(const Sample* samples, size_t count, uint32_t startedAt) {
   File f = LittleFS.open(pathOf(id), "a");
   bool ok = static_cast<bool>(f);
   if (ok && isNew) {
-    const Header header = {kMagic, startedAt};
+    const Header header = {training ? kTrainingMagic : kMagic, startedAt};
     ok = f.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header)) == sizeof(header);
   }
   ok = ok && f.write(reinterpret_cast<const uint8_t*>(samples), count * sizeof(Sample)) == count * sizeof(Sample);

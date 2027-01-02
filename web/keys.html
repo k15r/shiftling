@@ -12,19 +12,21 @@ svg .view{font-weight:400;font-size:11px;fill:#9c9c9c}
 .key{cursor:pointer}.key .cap{stroke:#8a8a8a;stroke-width:1.5}.key.chosen .cap{stroke:#fff;stroke-width:3}.key.down .cap{fill:#fff;stroke:#fff}.key.down text{fill:#111!important}
 .line{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:8px;align-items:center;padding:3px 6px;border-radius:8px;border:1px solid transparent}
 .line.chosen{border-color:#8a8a8a}.line.down{background:#efefef;color:#111}.line label{font-size:15px;line-height:1.25}
-.line small{grid-column:1/-1;color:#fbb315}.line.down small{color:#111}
+.line .long{color:#9c9c9c;font-size:14px;padding-left:10px}.line.down .long{color:#111}.line small{grid-column:1/-1;color:#fbb315}.line.down small{color:#111}
 select,button{width:100%;font:inherit;font-size:15px;padding:8px;border-radius:8px;border:1px solid #474747;background:#0b0b0b;color:#efefef}
 button{cursor:pointer;margin-top:14px;padding:12px}#message{min-height:1.5em;color:#efefef}
 </style></head><body>
 <h1>Tasten</h1><a href="/">Zur Anzeige</a> · <a href="/settings">Einstellungen</a>
 <p id="state" role="status">Lade …</p>
+<p>Mit „lang“ kann eine Taste eine zweite Funktion bekommen: 0,7 Sekunden halten. Die kurze Funktion kommt dann erst beim Loslassen, für Schalten und Lenken ist das ungünstig.</p>
 <div id="grips"></div>
 <button id="standard" type="button">Standardbelegung wiederherstellen</button><p id="message" role="status"></p>
 <script>
 const $=id=>document.getElementById(id),NS='http://www.w3.org/2000/svg';
-const groups=[['Gangschaltung',[[0xF1,'Schwerer schalten'],[0xF2,'Leichter schalten']]],
+const groups=[['Gangschaltung',[[0xF1,'Schwerer schalten'],[0xF2,'Leichter schalten'],[0xF3,'Automatik an/aus'],[0xF4,'Automatik: Trittfrequenz +'],[0xF5,'Automatik: Trittfrequenz −']]],
  ['In der App',[[0x18,'Nach links lenken'],[0x19,'Nach rechts lenken'],[0x12,'Navigieren: links'],[0x13,'Navigieren: rechts'],[0x10,'Navigieren: hoch'],[0x11,'Navigieren: runter'],[0x14,'Bestätigen'],[0x15,'Zurück'],[0x16,'Menü'],[0x17,'Startseite'],[0x40,'Kamera wechseln'],[0x3B,'Route ändern'],[0x37,'Umdrehen'],[0x3A,'Zu anderem Fahrer'],[0x39,'Pause machen']]],
- ['Training',[[0x30,'Intensität erhöhen'],[0x31,'Intensität senken'],[0x32,'Nächstes Intervall'],[0x36,'Voriges Intervall'],[0x33,'Training anhalten'],[0x34,'Training fortsetzen'],[0x35,'Runde'],[0x38,'Modus wechseln'],[0x3C,'Tempomat']]]];
+ ['Aufzeichnung',[[0xF6,'Training starten/beenden']]],
+ ['Training in der App',[[0x30,'Intensität erhöhen'],[0x31,'Intensität senken'],[0x32,'Nächstes Intervall'],[0x36,'Voriges Intervall'],[0x33,'Training anhalten'],[0x34,'Training fortsetzen'],[0x35,'Runde'],[0x38,'Modus wechseln'],[0x3C,'Tempomat']]]];
 // Bit number, name, shape and place in the drawing of the left grip. The right one is mirrored.
 const round=(id,name,sign,x,y,ink='#efefef',fill='#303030')=>({id,name,sign,ink,fill,x,y,d:`M${x-13} ${y}a13 13 0 1 0 26 0a13 13 0 1 0-26 0z`});
 const sides=(up,low,tip,z,pad)=>[
@@ -36,7 +38,7 @@ const sides=(up,low,tip,z,pad)=>[
 const grips=[{title:'Linker Griff',flip:false,keys:[round(1,'Pfeil hoch','▲',163,204),round(0,'Pfeil links','◀',133,233),round(2,'Pfeil rechts','▶',193,233),round(3,'Pfeil runter','▼',163,262),...sides(8,9,10,11,16)]},
  {title:'Rechter Griff',flip:true,keys:[round(6,'Y','Y',163,204,'#fff','#1677ad'),round(7,'Z (orange)','Z',193,233,'#111','#ff8a2a'),round(4,'A','A',133,233,'#111','#2fc65a'),round(5,'B','B',163,262,'#fff','#b5309f'),...sides(12,13,14,15,17)]}];
 const el=(tag,attrs,...kids)=>{const e=document.createElementNS(NS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);e.append(...kids);return e};
-let keys=[],standard=[],known=[],saving=false;const parts={};
+let keys=[],long=[],standard=[],known=[],saving=false;const parts={};
 function choose(id){for(const k in parts)for(const e of parts[k])e.classList.toggle('chosen',+k===id)}
 for(const g of grips){
   const body=el('g',g.flip?{transform:'translate(470 0) scale(-1 1)'}:{},
@@ -54,24 +56,27 @@ for(const g of grips){
     const key=el('g',{class:'key'},el('path',{d:k.d,class:'cap',fill:k.fill||'#303030',...(g.flip?{transform:'translate(470 0) scale(-1 1)'}:{})}),sign);svg.append(key);
     const line=document.createElement('div'),label=document.createElement('label'),select=document.createElement('select'),note=document.createElement('small');
     line.className='line';label.htmlFor=select.id='key'+k.id;label.textContent=/^[1-4]$/.test(k.sign)?`${k.sign} · ${k.name}`:/^.$/.test(k.name)||k.name.startsWith('Z')?k.name:`${k.sign} ${k.name}`;
-    select.append(new Option('Nichts',0));
-    for(const[name,list]of groups){const o=document.createElement('optgroup');o.label=name;o.append(...list.map(([v,t])=>new Option(t,v)));select.append(o)}
-    line.append(label,select,note);box.append(line);parts[k.id]=[key,line];
+    const longLabel=document.createElement('label'),longSelect=document.createElement('select');
+    longLabel.className='long';longLabel.textContent='lang';longLabel.htmlFor=longSelect.id='long'+k.id;longSelect.setAttribute('aria-label',label.textContent+', lang gedrückt');
+    for(const[box,none]of[[select,'Nichts'],[longSelect,'–']]){box.append(new Option(none,0));
+      for(const[name,list]of groups){const o=document.createElement('optgroup');o.label=name;o.append(...list.map(([v,t])=>new Option(t,v)));box.append(o)}}
+    line.append(label,select,longLabel,longSelect,note);box.append(line);parts[k.id]=[key,line];
     key.onclick=()=>{choose(k.id);line.scrollIntoView({block:'nearest',behavior:'smooth'});select.focus()};
-    select.onfocus=()=>choose(k.id);
-    select.onchange=()=>{const next=[...keys];next[k.id]=+select.value;save(next)}}
+    select.onfocus=longSelect.onfocus=()=>choose(k.id);
+    select.onchange=()=>{const next=[...keys];next[k.id]=+select.value;save(next,long)};
+    longSelect.onchange=()=>{const next=[...long];next[k.id]=+longSelect.value;save(keys,next)}}
   $('grips').append(box)}
-function show(){keys.forEach((a,id)=>{const line=parts[id][1];line.querySelector('select').value=a;
-  line.querySelector('small').textContent=a&&a<0xF0&&known.length&&!known.includes(a)?'Kennt die verbundene App nicht':''})}
-async function save(next){saving=true;const say=t=>$('message').textContent=t;
-  try{const r=await fetch('/api/keys',{method:'POST',headers:{'X-Shiftling':'1'},body:new URLSearchParams({keys:next.join(',')})});
-    if(r.ok){keys=next;say('Gespeichert und sofort aktiv.')}else say(await r.text())}catch{say('Der ESP32 antwortet nicht.')}
+function show(){const strange=a=>a&&a<0xF0&&known.length&&!known.includes(a);keys.forEach((a,id)=>{const line=parts[id][1];$('key'+id).value=a;$('long'+id).value=long[id];
+  line.querySelector('small').textContent=strange(a)||strange(long[id])?'Kennt die verbundene App nicht':''})}
+async function save(next,nextLong){saving=true;const say=t=>$('message').textContent=t;
+  try{const r=await fetch('/api/keys',{method:'POST',headers:{'X-Shiftling':'1'},body:new URLSearchParams({keys:next.join(','),long:nextLong.join(',')})});
+    if(r.ok){keys=next;long=nextLong;say('Gespeichert und sofort aktiv.')}else say(await r.text())}catch{say('Der ESP32 antwortet nicht.')}
   saving=false;show()}
-$('standard').onclick=()=>{if(standard.length&&confirm('Alle Tasten auf die Standardbelegung zurücksetzen?'))save([...standard])};
+$('standard').onclick=()=>{if(standard.length&&confirm('Alle Tasten auf die Standardbelegung zurücksetzen?'))save([...standard],standard.map(()=>0))};
 async function tick(){
   try{const s=await(await fetch('/api/keys',{signal:AbortSignal.timeout(3000)})).json();standard=s.standard;
-    const changed=JSON.stringify([s.keys,s.known])!==JSON.stringify([keys,known]);
-    if(!saving&&changed){keys=s.keys;known=s.known;show()}
+    const changed=JSON.stringify([s.keys,s.long,s.known])!==JSON.stringify([keys,long,known]);
+    if(!saving&&changed){keys=s.keys;long=s.long;known=s.known;show()}
     for(const k in parts)for(const e of parts[k])e.classList.toggle('down',!!(s.pressed>>k&1));
     $('state').textContent=(s.ride?'Drück am Rad eine Taste, dann leuchtet sie hier auf.':'Die Zwift Ride ist nicht verbunden. Drück dort eine Taste, um sie aufzuwecken.')+(s.app?` Verbundene App: ${s.app}.`:'');
   }catch{$('state').textContent='Der ESP32 antwortet nicht.'}

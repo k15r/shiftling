@@ -15,6 +15,8 @@
 #include <string>
 
 #include "../common/remote.h"
+#include "auto_shift.h"
+#include "key_press.h"
 #include "bc2.h"
 #include "obc.h"
 #include "ride_log.h"
@@ -93,6 +95,13 @@ volatile float appCrr = 0.004f;
 volatile float appCw = 0.51f;
 volatile int wantedGear = 0;  // 0-based
 volatile bool limitHit = false;  // a shift found no gear left; until felt
+portMUX_TYPE gearLock = portMUX_INITIALIZER_UNLOCKED;  // for changes that depend on the old gear
+volatile bool autoPressed = false;   // these until loop() has seen them
+volatile bool riderShifted = false;
+volatile bool trainingPressed = false;
+volatile int autoAdjust = 0;         // rpm to add to the target
+constexpr int kAdjustRpm = 2;
+volatile int autoTarget = 0;         // rpm, 0 = automatic shifting is off
 
 volatile int lastPowerW = 0;
 volatile uint32_t lastPowerMs = 0;
@@ -101,6 +110,12 @@ volatile uint32_t lastCadenceMs = 0;
 volatile uint32_t lastPressed = 0;   // bits as in settings::Settings::keys
 volatile uint32_t recentlyPressed = 0;  // since the keys page last asked
 volatile uint32_t lastPressMs = 0;
+struct KeyEvent {
+  uint32_t pressed;
+  uint32_t ms;
+  bool lost;  // the Ride is gone: release everything
+};
+QueueHandle_t keyEvents = nullptr;  // from Bluetooth callbacks to keyTask
 volatile int rideBattery = -1;  // percent, left controller
 
 std::string hex(const uint8_t* data, size_t len) {
@@ -114,6 +129,15 @@ std::string hex(const uint8_t* data, size_t len) {
 }
 
 uint16_t u16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+
+// Percent. Apps can send less than the real grade to make hills easier, but still
+// calculate speed and climb with the real one.
+float realGrade() {
+  const int sent = appGrade, percent = settings::get().appPercent;
+  // MyWhoosh 5.7.0 at 50 % sends 0.20 % on flat roads and exactly half on climbs.
+  if (percent < 100 && abs(sent) <= 20) return 0;
+  return static_cast<float>(sent) / percent;
+}
 
 // Zero once the KICKR has stopped reporting.
 int currentPower() { return trainer.ready && millis() - lastPowerMs < 3000 ? lastPowerW : 0; }
@@ -246,7 +270,8 @@ void startAppServer() {
   const uint8_t unknownLevel = 100;
   appBattery->setValue(&unknownLevel, 1);
   obc::addBleService(server);
-  bc2::addService(server);
+  const bool asBc2 = settings::get().bc2;
+  if (asBc2) bc2::addService(server);
 
   server->start();
 
@@ -259,11 +284,14 @@ void startAppServer() {
   data.setName(remote::deviceName());
   NimBLEDevice::getAdvertising()->setAdvertisementData(data);
   // No room left in the advertisement itself for a long identifier, and only one
-  // fits here. MyWhoosh looks for the BC2. OpenBikeControl over Bluetooth is
-  // still offered, but apps that search for its identifier will not find it.
+  // fits here. As a BC2 we still offer OpenBikeControl over Bluetooth, but apps that
+  // search for the identifier of its controller service will not find it.
   NimBLEAdvertisementData more;
-  more.addServiceUUID(NimBLEUUID(bc2::kServiceUuid));
-  NimBLEDevice::getAdvertising()->setScanResponseData(more);
+  more.addServiceUUID(NimBLEUUID(asBc2 ? bc2::kServiceUuid : obc::kBleServiceUuid));
+  // The short one of all OpenBikeControl devices, from version 2 of the protocol on.
+  more.addServiceUUID(NimBLEUUID(static_cast<uint16_t>(0xFC13)));
+  const bool ok = NimBLEDevice::getAdvertising()->setScanResponseData(more);
+  remote::logf("[%lu] APP Bluetooth buttons as %s%s\n", millis(), asBc2 ? "CYCPLUS BC2" : "OpenBikeControl", ok ? "" : ": FAILED");
 }
 
 // Answers after the write itself has been acknowledged.
@@ -292,7 +320,8 @@ class ClientCallbacks : public NimBLEClientCallbacks {
     peer.found = false;
     if (&peer == &ride) {
       lastPressed = 0;
-      obc::update(nullptr, 0);  // release everything
+      const KeyEvent event = {0, millis(), true};
+      xQueueSend(keyEvents, &event, 0);
     }
     remote::logf("[%lu] %s disconnected reason=%d\n", millis(), peer.tag, reason);
   }
@@ -314,6 +343,12 @@ class ScanCallbacks : public NimBLEScanCallbacks {
   }
 } scanCallbacks;
 
+void adjustAuto(int rpm) {
+  portENTER_CRITICAL(&gearLock);
+  autoAdjust = autoAdjust + rpm;
+  portEXIT_CRITICAL(&gearLock);
+}
+
 // A paddle counts as pulled in either direction and lets go at a lower value, so
 // that it cannot flicker.
 void onRideMessage(const uint8_t* d, size_t len) {
@@ -330,22 +365,61 @@ void onRideMessage(const uint8_t* d, size_t len) {
   recentlyPressed = recentlyPressed | newlyPressed;
   if (newlyPressed) lastPressMs = millis();
 
-  const settings::Settings s = settings::get();
-  uint8_t held[settings::kKeyCount];
+  const KeyEvent event = {pressed, millis(), false};
+  xQueueSend(keyEvents, &event, 0);
+}
+
+void actOnKeys(const KeyPresses::Result& keys, const settings::Settings& s) {
+  uint8_t held[2 * settings::kKeyCount];
   int count = 0;
   bool harder = false, easier = false;  // two keys at once still shift once
-  for (int i = 0; i < settings::kKeyCount; ++i) {
-    const uint8_t action = s.keys[i];
-    const bool isNew = newlyPressed >> i & 1;
+  int adjust = 0;
+  for (int i = 0; i < 2 * settings::kKeyCount; ++i) {
+    const bool isLong = i >= settings::kKeyCount;
+    const int key = i % settings::kKeyCount;
+    const uint8_t action = isLong ? s.longKeys[key] : s.keys[key];
+    const bool isNew = (isLong ? keys.longNew : keys.shortNew) >> key & 1;
+    const bool isHeld = (isLong ? keys.longHeld : keys.shortHeld) >> key & 1;
     if (action == settings::kHarder) harder = harder || isNew;
     else if (action == settings::kEasier) easier = easier || isNew;
-    else if (action != settings::kNothing && (pressed >> i & 1)) held[count++] = action;
+    else if (action == settings::kAutoShift) autoPressed = autoPressed || isNew;
+    else if (action == settings::kTraining) trainingPressed = trainingPressed || isNew;
+    else if (action == settings::kCadenceUp) adjust += isNew ? kAdjustRpm : 0;
+    else if (action == settings::kCadenceDown) adjust -= isNew ? kAdjustRpm : 0;
+    else if (action != settings::kNothing && isHeld) held[count++] = action;
   }
   obc::update(held, count);
+  if (adjust) adjustAuto(adjust);
+  if (!harder && !easier) return;
+  portENTER_CRITICAL(&gearLock);
   const int gear = wantedGear;
   if (harder) wantedGear = min(gear + 1, s.gearCount - 1);
   if (easier) wantedGear = max(int(wantedGear) - 1, 0);
-  if (harder != easier && wantedGear == gear) limitHit = true;
+  riderShifted = true;
+  const bool atLimit = harder != easier && wantedGear == gear;
+  portEXIT_CRITICAL(&gearLock);
+  if (atLimit) limitHit = true;
+}
+
+// A task of its own, as loop() can be busy connecting for seconds.
+void keyTask(void*) {
+  KeyPresses presses;
+  uint32_t pressed = 0;
+  for (;;) {
+    KeyEvent event;
+    uint32_t now;
+    if (xQueueReceive(keyEvents, &event, pdMS_TO_TICKS(20)) == pdTRUE) {
+      pressed = event.pressed;
+      now = event.ms;
+      if (event.lost) presses.clear();
+    } else {
+      now = millis();
+    }
+    const settings::Settings s = settings::get();
+    uint32_t hasLong = 0;
+    for (int i = 0; i < settings::kKeyCount; ++i) hasLong |= s.longKeys[i] != settings::kNothing ? 1u << i : 0;
+    actOnKeys(presses.update(pressed, hasLong, now), s);
+  }
 }
 
 void onNotify(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool) {
@@ -439,32 +513,108 @@ void connectPeer(Peer& peer) {
 
 enum Side : uint8_t { kLeft = 0, kRight = 1, kBoth = 2 };
 
-// One short buzz. Sent without waiting for an answer, so that it never delays the
-// next shift. The pattern 0x20 stored in the controller, meant for "no gear left",
-// is not used: the Ride often ignored it.
-void vibrate(Side side) {
+// One buzz. Sent without waiting for an answer, so that it never delays the next
+// shift. The pattern 0x20 stored in the controller, meant for "no gear left", is not
+// used: the Ride often ignored it.
+void vibrate(Side side, bool isLong = false) {
   auto* chr = ride.ready ? ride.zwiftControl : nullptr;
   if (!chr || !settings::get().vibrate) return;
-  // The last four bytes are the wave: 0 = strongest, 127 = off.
-  const uint8_t command[] = {0x12, 0x12, 0x0C, 0x0A, 0x0A, 0x08, side, 0x10, 0x00, 0x22, 4, 0, 30, 30, 0};
-  const bool ok = chr->writeValue(command, sizeof(command), false);
+  // The wave has 1 to 15 values: 0 = strongest, 127 = off.
+  const uint8_t values = isLong ? 15 : 4;
+  uint8_t command[11 + 15] = {0x12, 0x12, static_cast<uint8_t>(values + 8), 0x0A, static_cast<uint8_t>(values + 6),
+                              0x08, side, 0x10, 0x00, 0x22, values};
+  if (!isLong) command[12] = command[13] = 30;
+  const bool ok = chr->writeValue(command, 11 + values, false);
   static const char* const kNames[] = {"left", "right", "both"};
-  remote::logf("[%lu] VIBRATE %s%s\n", millis(), kNames[side], ok ? "" : " FAILED");
+  remote::logf("[%lu] VIBRATE %s%s%s\n", millis(), kNames[side], isLong ? " long" : "", ok ? "" : " FAILED");
 }
 
-// Two buzzes on both sides: there is no gear left.
-void vibrateAtLimit() {
-  constexpr uint32_t kGapMs = 180;
-  static uint32_t firstMs = 0;
-  static bool secondDue = false;
+// Several buzzes on both sides. A new series replaces one that is still going on.
+struct {
+  int left = 0;
+  bool isLong = false;
+  uint32_t nextMs = 0;
+} series;
+
+void vibrateSeries(int count, bool isLong) {
+  series.left = count;
+  series.isLong = isLong;
+  series.nextMs = millis();
+}
+
+void continueSeries() {
   if (limitHit) {
     limitHit = false;
-    vibrate(kBoth);
-    firstMs = millis();
-    secondDue = true;
-  } else if (secondDue && millis() - firstMs >= kGapMs) {
-    secondDue = false;
-    vibrate(kBoth);
+    vibrateSeries(2, false);  // no gear left, or nothing to do
+  }
+  if (!series.left || static_cast<int32_t>(millis() - series.nextMs) < 0) return;
+  --series.left;
+  vibrate(kBoth, series.isLong);
+  series.nextMs = millis() + (series.isLong ? 700 : 180);
+}
+
+// Three short buzzes once a training has begun, three long ones once it is saved.
+void updateTraining() {
+  if (trainingPressed) {
+    trainingPressed = false;
+    ride_log::setTraining(!ride_log::totals().training);
+  }
+  static bool was = false;
+  const bool is = ride_log::totals().training;
+  if (is == was) return;
+  was = is;
+  vibrateSeries(3, !is);
+  remote::logf("[%lu] TRAINING %s\n", millis(), is ? "started" : "ended");
+}
+
+void updateAutoShift() {
+  static AutoShift automatic;
+  static uint32_t lastMs = 0;
+  const uint32_t now = millis();
+  if (autoPressed) {
+    autoPressed = false;
+    if (automatic.on()) {
+      automatic.switchOff();
+      vibrate(kBoth);
+    } else if (automatic.switchOn(now)) {
+      vibrate(kBoth);
+    } else {
+      limitHit = true;  // not pedalling, so there is no cadence to keep
+    }
+    autoTarget = lroundf(automatic.target());
+    remote::logf("[%lu] AUTO %s target=%d\n", millis(), automatic.on() ? "on" : "off", int(autoTarget));
+  }
+  portENTER_CRITICAL(&gearLock);
+  const int adjust = autoAdjust;
+  autoAdjust = 0;
+  portEXIT_CRITICAL(&gearLock);
+  if (adjust && automatic.on()) {
+    automatic.adjust(adjust);
+    autoTarget = lroundf(automatic.target());
+    vibrate(adjust > 0 ? kRight : kLeft);
+    remote::logf("[%lu] AUTO target=%d\n", millis(), int(autoTarget));
+  } else if (adjust) {
+    limitHit = true;  // nothing to adjust
+  }
+  if (now - lastMs < 100) return;
+  lastMs = now;
+  const settings::Settings s = settings::get();
+  portENTER_CRITICAL(&gearLock);
+  const int gear = wantedGear;
+  const bool shifted = riderShifted;
+  riderShifted = false;
+  portEXIT_CRITICAL(&gearLock);
+  if (shifted) automatic.riderShifted(now);
+  if (gear >= s.gearCount) return;  // the list has just become shorter
+  const int next = automatic.update(currentCadence(), currentPower(), gear, s.gears, s.gearCount, now);
+  if (next == gear) return;
+  portENTER_CRITICAL(&gearLock);
+  const bool taken = !riderShifted && wantedGear == gear;  // the rider goes first
+  if (taken) wantedGear = next;
+  portEXIT_CRITICAL(&gearLock);
+  if (taken) {
+    remote::logf("[%lu] AUTO gear %d -> %d cadence=%.1f target=%d\n", millis(), gear + 1, next + 1,
+                 automatic.cadence(), int(autoTarget));
   }
 }
 
@@ -501,7 +651,6 @@ void updateTrainer() {
                    grade / 100.0);
     }
   }
-  vibrateAtLimit();
 }
 
 // ------------------------------------------------------------------ status
@@ -518,7 +667,7 @@ std::string statusText() {
            ride.ready ? "ready" : "searching...", static_cast<unsigned long>(ride.drops),
            appConnected ? "connected" : ("waiting, pair " + remote::deviceName()).c_str(), static_cast<unsigned long>(appDrops),
            obc::bluetoothApps() ? "connected (Bluetooth)" : obc::connectedApps() ? "connected (Wi-Fi)" : "not connected",
-           int(rideBattery), int(wantedGear) + 1, s.gearCount, s.gears[wantedGear] / 10000.0, appGrade / 100.0, power, cadence,
+           int(rideBattery), int(wantedGear) + 1, s.gearCount, s.gears[wantedGear] / 10000.0, realGrade(), power, cadence,
            millis() / 1000);
   return buf;
 }
@@ -534,18 +683,22 @@ void handleLive(WebServer& server) {
   const settings::Settings s = settings::get();
   const ride_log::Totals t = ride_log::totals();
   const int gear = wantedGear;
-  char json[640];
+  const ride_log::Ended e = ride_log::lastTraining();
+  char json[800];
   snprintf(json, sizeof(json),
            "{\"ride\":%lu,\"samples\":%lu,\"seconds\":%lu,\"gear\":%d,\"gears\":%d,\"ratio\":%.2f,"
            "\"power\":%d,\"cadence\":%d,\"grade\":%.2f,\"speed\":%.1f,\"distance\":%.0f,\"climb\":%.0f,"
            "\"kj\":%.0f,\"average\":%.0f,\"ftp\":%d,\"kickr\":%s,\"controls\":%s,\"app\":%s,"
-           "\"buttons\":%s,\"battery\":%d}",
+           "\"buttons\":%s,\"battery\":%d,\"auto\":%d,\"training\":%s,"
+           "\"ended\":{\"count\":%lu,\"seconds\":%lu,\"distance\":%.0f,\"ok\":%s}}",
            static_cast<unsigned long>(t.rideId), static_cast<unsigned long>(t.samples),
            static_cast<unsigned long>(t.seconds), gear + 1, s.gearCount, s.gears[gear] / 10000.0,
-           currentPower(), currentCadence(), appGrade / 100.0, t.speed * 3.6, t.distanceM, t.climbM,
+           currentPower(), currentCadence(), realGrade(), t.speed * 3.6, t.distanceM, t.climbM,
            t.energyJ / 1000, t.seconds ? t.energyJ / t.seconds : 0.0f, s.ftpWatts,
            trainer.ready ? "true" : "false", ride.ready ? "true" : "false", appConnected ? "true" : "false",
-           obc::connectedApps() ? "true" : "false", int(rideBattery));
+           obc::connectedApps() ? "true" : "false", int(rideBattery), int(autoTarget),
+           t.training ? "true" : "false", static_cast<unsigned long>(e.count),
+           static_cast<unsigned long>(e.seconds), e.distanceM, e.ok ? "true" : "false");
   server.send(200, "application/json", json);
 }
 
@@ -567,8 +720,10 @@ void handleGetSettings(WebServer& server) {
   std::string json = "{\"gears\":[";
   for (int i = 0; i < s.gearCount; ++i) json += (i ? "," : "") + std::to_string(s.gears[i]);
   json += "],\"start\":" + std::to_string(s.startGear) + ",\"hill\":" + std::to_string(s.hillPercent) +
+          ",\"share\":" + std::to_string(s.appPercent) +
           ",\"ftp\":" + std::to_string(s.ftpWatts) + ",\"kg\":" + std::to_string(s.riderKg) +
-          ",\"vibrate\":" + (s.vibrate ? "1" : "0") + "}";
+          ",\"vibrate\":" + (s.vibrate ? "1" : "0") +
+          ",\"bc2\":" + (s.bc2 ? "1" : "0") + "}";
   server.send(200, "application/json", json.c_str());
 }
 
@@ -591,8 +746,10 @@ void handleSetSettings(WebServer& server) {
   }
   s.startGear = server.arg("start").toInt();
   s.hillPercent = server.arg("hill").toInt();
+  if (server.hasArg("share")) s.appPercent = server.arg("share").toInt();
   s.ftpWatts = server.arg("ftp").toInt();
   s.riderKg = server.arg("kg").toInt();
+  if (server.hasArg("bc2")) s.bc2 = server.arg("bc2") != "0";
   if (server.hasArg("vibrate")) s.vibrate = server.arg("vibrate") != "0";
   const std::string problem = settings::set(s);
   if (!problem.empty()) return server.send(400, "text/plain; charset=utf-8", problem.c_str());
@@ -615,6 +772,7 @@ void handleGetKeys(WebServer& server) {
   const uint32_t pressed = lastPressed | recentlyPressed;
   recentlyPressed = 0;
   const std::string json = "{\"keys\":" + numberList(s.keys, settings::kKeyCount) +
+                           ",\"long\":" + numberList(s.longKeys, settings::kKeyCount) +
                            ",\"standard\":" + numberList(standard.keys, settings::kKeyCount) +
                            ",\"pressed\":" + std::to_string(pressed) +
                            ",\"ride\":" + (ride.ready ? "true" : "false") +
@@ -623,24 +781,28 @@ void handleGetKeys(WebServer& server) {
   server.send(200, "application/json", json.c_str());
 }
 
+// Exactly one number per key, separated by commas.
+bool readKeys(const String& list, uint8_t* keys) {
+  const char* p = list.c_str();
+  for (int i = 0; i < settings::kKeyCount; ++i) {
+    char* end;
+    const unsigned long value = strtoul(p, &end, 10);
+    if (end == p || value > 255 || *end != (i + 1 < settings::kKeyCount ? ',' : '\0')) return false;
+    keys[i] = value;
+    p = end + 1;
+  }
+  return true;
+}
+
 void handleSetKeys(WebServer& server) {
   if (!remote::requireOwnPage(server)) return;
   settings::Settings s = settings::get();
-  const String list = server.arg("keys");
-  const char* p = list.c_str();
-  int count = 0;
-  while (*p && count <= settings::kKeyCount) {
-    char* end;
-    const unsigned long value = strtoul(p, &end, 10);
-    if (end == p || value > 255) break;
-    if (count < settings::kKeyCount) s.keys[count] = value;
-    ++count;
-    p = *end == ',' ? end + 1 : end;
-  }
-  const std::string problem =
-      *p || count != settings::kKeyCount ? "Die Tastenliste ist unvollständig." : settings::set(s);
+  const bool ok = readKeys(server.arg("keys"), s.keys) &&
+                  (!server.hasArg("long") || readKeys(server.arg("long"), s.longKeys));
+  const std::string problem = ok ? settings::set(s) : "Die Tastenliste ist unvollständig.";
   if (!problem.empty()) return server.send(400, "text/plain; charset=utf-8", problem.c_str());
-  remote::logf("[%lu] KEYS saved: %s\n", millis(), hex(s.keys, sizeof(s.keys)).c_str());
+  remote::logf("[%lu] KEYS saved: %s| long: %s\n", millis(), hex(s.keys, sizeof(s.keys)).c_str(),
+               hex(s.longKeys, sizeof(s.longKeys)).c_str());
   server.send(200, "text/plain", "ok");
 }
 
@@ -656,9 +818,14 @@ void addRoutes(WebServer& server) {
   server.on("/api/history", HTTP_GET, [&server] { handleHistory(server); });
   server.on("/api/settings", HTTP_GET, [&server] { handleGetSettings(server); });
   server.on("/api/settings", HTTP_POST, [&server] { handleSetSettings(server); });
-  server.on("/api/ride/reset", HTTP_POST, [&server] {
+  server.on("/api/training", HTTP_POST, [&server] {
     if (!remote::requireOwnPage(server)) return;
-    ride_log::reset();
+    ride_log::setTraining(server.arg("on") == "1");
+    server.send(200, "text/plain", "ok");
+  });
+  server.on("/api/auto", HTTP_POST, [&server] {
+    if (!remote::requireOwnPage(server)) return;
+    adjustAuto(server.arg("up") == "1" ? kAdjustRpm : -kAdjustRpm);
     server.send(200, "text/plain", "ok");
   });
 }
@@ -672,7 +839,7 @@ void rideTask(void*) {
     in.cadence = currentCadence();
     in.gear = wantedGear + 1;
     in.massKg = settings::get().riderKg + kBikeKg;
-    in.road.gradePercent = appGrade / 100.0f;
+    in.road.gradePercent = realGrade();
     in.road.headwind = appHeadwind;
     in.road.crr = appCrr;
     in.road.cw = appCw;
@@ -733,6 +900,8 @@ void setup() {
   xTaskCreate(ledTask, "led", 3072, nullptr, 1, nullptr);
   controlReplies = xQueueCreate(16, sizeof(ControlReply));
   obc::begin();
+  keyEvents = xQueueCreate(32, sizeof(KeyEvent));
+  xTaskCreate(keyTask, "keys", 6144, nullptr, 3, nullptr);
 
   NimBLEDevice::init(remote::deviceName());
   startAppServer();
@@ -791,7 +960,10 @@ void loop() {
 
   sendControlReplies();
   bc2::loop();
+  updateTraining();
+  updateAutoShift();
   updateTrainer();
+  continueSeries();
 
   static uint32_t lastStatusMs = 0;
   if (millis() - lastStatusMs >= 2000) {

@@ -14,7 +14,7 @@ extern const char kServiceUuid[];
 void addService(NimBLEServer* server);  // call before the server starts
 void loop();                            // greets an app that has just subscribed
 
-// Returns false if no app listens. Call from Bluetooth callbacks only.
+// Returns false if no app listens. Call from one task only.
 bool update(bool left, bool right);
 
 bool listening();

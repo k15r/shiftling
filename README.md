@@ -38,20 +38,31 @@ To forget the Wi-Fi network, name, key, settings and rides, use the button at th
 the settings page, or hold the BOOT button until the LED turns steady white after
 10 s and let go. Holding it for more than 30 s does nothing.
 
-Rides of 5 minutes or more are saved in flash by themselves, with room for about
+"Training starten" on the display, or a key, begins a recording at zero and "Training
+beenden" saves it, whatever its length. Breaks do not split it, but a restart of the
+board does. Three short buzzes confirm the start, three long ones the end. Outside a training, rides of 5 minutes or more are saved in flash by themselves, with room for about
 75 hours; then the oldest goes. `/rides` lists them and offers each as a FIT file.
-Speed, distance and climb are estimates. The date comes from `pool.ntp.org`. A
-ride ends with "Neue Fahrt" or after a break of 30 minutes.
+Speed, distance and climb are estimates. If the app is set to send only part of
+the real grade, enter the same percentage in the settings, or they come out wrong. The date comes from `pool.ntp.org`. Such a
+ride ends when a training starts or after a break of 30 minutes.
 
 The controller vibrates once the trainer has taken a new gear, right for harder and
 left for easier, and twice on both sides when there is no gear left.
 
-`/keys` shows the controllers, lights up the key that is pressed and sets what each
-does. Actions the connected app does not list are marked.
+Automatic shifting ("Automatik an/aus") has no key until you choose one on `/keys`.
+It takes the cadence at that moment as its target and shifts to stay near it; off and
+on again takes a new one. Shifting yourself pauses it for 5 s. One buzz on both sides
+means switched on or off, two that you were not pedalling. The display shows the target
+with buttons to change it by 2 rpm; keys can do that too.
 
-MyWhoosh 5.7.0 steers over Wi-Fi but ignores the choice at junctions. To try it
-over Bluetooth, pair the board there a second time, as a steering device: it also
-presents itself as a CYCPLUS BC2. Not confirmed yet.
+`/keys` shows the controllers, lights up the key that is pressed and sets what each
+does. A key can have a second action for a long press (0.7 s); its first one then
+waits for the release. Actions the connected app does not list are marked.
+
+MyWhoosh 5.7.0 steers over Wi-Fi but ignores the choice at junctions. The settings
+offer to pose as a CYCPLUS BC2 as well, to be paired there as a steering device, but
+that did not help at junctions either. It is off unless switched on, as apps cannot
+find the OpenBikeControl buttons over Bluetooth meanwhile.
 
 LED: red = nothing found, blue = trainer only, purple = Ride only, green = both,
 turquoise = app connected too, blinking = no Wi-Fi, blinking yellow = setup

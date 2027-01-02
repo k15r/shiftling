@@ -6,8 +6,10 @@ const port = Number(process.argv[2] || 8080);
 const pages = {'/': 'hud.html', '/settings': 'settings.html', '/wifi': 'wifi.html', '/rides': 'rides.html', '/keys': 'keys.html'};
 const gears = [7500, 8700, 9900, 11100, 12300, 13800, 15300, 16800, 18600, 20400, 22200, 24000,
   26100, 28200, 30300, 32400, 34900, 37400, 39900, 42400, 45400, 48400, 51400, 54900];
-let settings = {gears, start: 12, hill: 100, ftp: 220, kg: 75, vibrate: 1};
-let samples = [], km = 0, m = 0, climb = 0, joules = 0, speed = 0, ride = 1;
+let settings = {gears, start: 12, hill: 100, share: 50, ftp: 220, kg: 75, vibrate: 1, bc2: 0};
+let samples = [], km = 0, m = 0, climb = 0, joules = 0, speed = 0, ride = 1, auto = 85, training = false, ended = {count: 0, seconds: 0, distance: 0, ok: true};
+const standard = [18, 16, 19, 17, 20, 21, 22, 64, 242, 242, 242, 0, 241, 241, 241, 0, 24, 25];
+let keys = [...standard], long = keys.map(() => 0);
 let wifi = {name: 'Shiftling 514', host: 'shiftling-514', connected: true, ssid: 'Beispiel-WLAN', ip: '192.168.1.50', rssi: -58, setup: false, state: 'idle'};
 
 function step() {
@@ -33,7 +35,7 @@ http.createServer((req, res) => {
   if (req.method === 'POST' && !req.headers['x-shiftling']) { res.statusCode = 403; return res.end('forbidden'); }
   if (url.pathname === '/api/live') {
     const s = samples[samples.length - 1] || {w: 0, c: 0, g: 0, gear: 12};
-    return json({ride, samples: samples.length, seconds: samples.length, gear: s.gear, gears: gears.length,
+    return json({ride, samples: samples.length, seconds: samples.length, gear: s.gear, gears: gears.length, auto, training, ended,
       ratio: gears[s.gear - 1] / 1e4, power: Math.round(s.w), cadence: Math.round(s.c), grade: s.g, speed: speed * 3.6,
       distance: km * 1000, climb, kj: joules / 1000, average: samples.length ? joules / samples.length : 0,
       ftp: settings.ftp, kickr: true, controls: true, app: true, buttons: false, battery: 60});
@@ -51,7 +53,7 @@ http.createServer((req, res) => {
     });
     return res.end(out);
   }
-  if (url.pathname === '/api/ride/reset') { samples = []; km = m = climb = joules = 0; ride++; return res.end('ok'); }
+  if (url.pathname === '/api/keys' && req.method === 'GET') return json({keys, long, standard, pressed: 0, ride: true, app: '', known: []});
   if (url.pathname === '/api/settings' && req.method === 'GET') return json(settings);
   if (url.pathname === '/api/wifi/scan') {
     return json({scanning: url.searchParams.has('start'), networks: url.searchParams.has('start') ? [] : [
@@ -63,8 +65,17 @@ http.createServer((req, res) => {
     let body = '';
     req.on('data', d => body += d).on('end', () => {
       const f = Object.fromEntries(new URLSearchParams(body));
-      if (url.pathname === '/api/settings') {
-        settings = {gears: f.gears.split(',').map(Number), start: +f.start, hill: +f.hill, ftp: +f.ftp, kg: +f.kg, vibrate: +f.vibrate};
+      if (url.pathname === '/api/training') {
+        if (training) ended = {count: ended.count + 1, seconds: samples.length, distance: km * 1000, ok: true};
+        training = f.on === '1';
+        samples = []; km = m = climb = joules = 0; ride++;
+      } else if (url.pathname === '/api/keys') {
+        keys = f.keys.split(',').map(Number);
+        long = f.long.split(',').map(Number);
+      } else if (url.pathname === '/api/auto') {
+        auto += f.up === '1' ? 2 : -2;
+      } else if (url.pathname === '/api/settings') {
+        settings = {gears: f.gears.split(',').map(Number), start: +f.start, hill: +f.hill, share: +f.share, ftp: +f.ftp, kg: +f.kg, vibrate: +f.vibrate, bc2: +f.bc2};
       } else if (url.pathname === '/api/reset') {
         return json({setup: 'Shiftling-514-Setup'});
       } else if (url.pathname === '/api/name') {

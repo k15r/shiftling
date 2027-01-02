@@ -36,12 +36,24 @@ struct Totals {
   float distanceM;
   float climbM;
   float energyJ;
+  bool training;  // started by the rider, kept whatever its length
+};
+
+// The training that ended last, so that the display can confirm it.
+struct Ended {
+  uint32_t count;  // since the start of the board
+  uint32_t seconds;
+  float distanceM;
+  bool ok;  // all of it is in flash
 };
 
 void begin();
 void tick(const Input& input, float dt);  // call about once per second
 Totals totals();
+Ended lastTraining();
 size_t copySamples(uint32_t from, Sample* out, size_t max);
-void reset();  // ends the ride, which stays saved, and begins a new one
+// Starts or ends a training. Either way the ride so far is closed and a new one
+// begins. Done by the next tick().
+void setTraining(bool on);
 
 }  // namespace ride_log
